@@ -27,7 +27,9 @@ func (f *fakeEvents) PostPublished(_ context.Context, p *Post) {
 func (f *fakeEvents) PostUnpublished(_ context.Context, p *Post) {
 	f.unpublished = append(f.unpublished, p.Row.ID)
 }
-func (f *fakeEvents) PostUpdated(_ context.Context, p *Post) { f.updated = append(f.updated, p.Row.ID) }
+func (f *fakeEvents) PostUpdated(_ context.Context, p *Post, _ *PostTaxonomy) {
+	f.updated = append(f.updated, p.Row.ID)
+}
 func (f *fakeEvents) PostDeleted(_ context.Context, p *Post) { f.deleted = append(f.deleted, p.Row.ID) }
 
 // serviceEnv is a content Service over a fresh temp-dir store with a recording

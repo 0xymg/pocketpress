@@ -1,9 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { decideRoute } from './route-guard';
+import { decideRoute, isHostedForm } from './route-guard';
 
 const user = { id: '1', name: 'Ada', email: 'ada@example.com', role: 'owner' as const };
 
 describe('decideRoute', () => {
+	it('keeps public hosted form routes outside admin setup and login', () => {
+		for (const pathname of ['/f/contact', '/f/team-feedback/']) {
+			expect(isHostedForm(pathname)).toBe(true);
+			expect(decideRoute({ loading: false, initialized: false, user: null, pathname })).toBeNull();
+			expect(decideRoute({ loading: false, initialized: true, user: null, pathname })).toBeNull();
+		}
+		for (const pathname of ['/f', '/forms/contact', '/f/contact/private']) expect(isHostedForm(pathname)).toBe(false);
+	});
+	it('preserves invitation links for signed-out and signed-in visitors and during setup outages', () => {
+		for (const visitor of [null, user]) {
+			expect(decideRoute({ loading: false, initialized: true, user: visitor, pathname: '/invite' })).toBeNull();
+		}
+		expect(decideRoute({ loading: false, initialized: false, user: null, pathname: '/invite' })).toBeNull();
+	});
 	it('does nothing while auth state is loading, regardless of route', () => {
 		expect(
 			decideRoute({ loading: true, initialized: false, user: null, pathname: '/' })

@@ -2,6 +2,8 @@ package content
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -26,21 +28,8 @@ const (
 // is an idempotent no-op that returns the post unchanged (and fires no
 // event). Returns store.ErrNotFound for an unknown id.
 func (s *Service) PublishPost(ctx context.Context, id string) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
+	changed, err := s.setValidatedStatus(ctx, id, store.PostStatusPublished, nil, nil)
 	if err != nil {
-		return Post{}, err
-	}
-	if existing.Status == store.PostStatusPublished {
-		// Already live: keep published_at, change nothing, fire nothing.
-		return s.loadPost(ctx, id)
-	}
-
-	publishedAt := existing.PublishedAt
-	if publishedAt == nil {
-		now := time.Now().UTC()
-		publishedAt = &now
-	}
-	if err := store.SetPostStatus(ctx, s.db, id, store.PostStatusPublished, publishedAt, nil); err != nil {
 		return Post{}, err
 	}
 
@@ -48,8 +37,10 @@ func (s *Service) PublishPost(ctx context.Context, id string) (Post, error) {
 	if err != nil {
 		return Post{}, err
 	}
-	s.logger.Info("post published", slog.String("post_id", id))
-	s.events.PostPublished(ctx, &p)
+	if changed {
+		s.logger.Info("post published", slog.String("post_id", id))
+		s.events.PostPublished(ctx, &p)
+	}
 	return p, nil
 }
 
@@ -93,22 +84,8 @@ func (s *Service) UnpublishPost(ctx context.Context, id string) (Post, error) {
 // once published keeps its original timestamp). Returns store.ErrNotFound for
 // an unknown id.
 func (s *Service) SchedulePost(ctx context.Context, id string, scheduledFor time.Time) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
-	if err != nil {
-		return Post{}, err
-	}
-	switch existing.Status {
-	case store.PostStatusDraft, store.PostStatusScheduled, store.PostStatusArchived:
-	default:
-		return Post{}, &ValidationError{Fields: map[string]string{"status": scheduleNotAllowedMessage}}
-	}
-
 	scheduledFor = scheduledFor.UTC()
-	if !scheduledFor.After(time.Now().UTC()) {
-		return Post{}, &ValidationError{Fields: map[string]string{"scheduled_for": scheduleNotFutureMessage}}
-	}
-
-	if err := store.SetPostStatus(ctx, s.db, id, store.PostStatusScheduled, existing.PublishedAt, &scheduledFor); err != nil {
+	if _, err := s.setValidatedStatus(ctx, id, store.PostStatusScheduled, &scheduledFor, nil); err != nil {
 		return Post{}, err
 	}
 
@@ -165,15 +142,20 @@ func (s *Service) PromoteScheduledPosts(ctx context.Context, now time.Time) ([]P
 
 	promoted := make([]Post, 0, len(due))
 	for _, row := range due {
-		publishedAt := row.PublishedAt
-		if publishedAt == nil {
-			// The intended publish time is scheduled_for, not the wall clock at
-			// promotion — a post that came due while the process was down is
-			// dated to when it should have gone live.
-			publishedAt = row.ScheduledFor
+		changed, err := s.setValidatedStatus(ctx, row.ID, store.PostStatusPublished, nil, row.ScheduledFor)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
 		}
-		if err := store.SetPostStatus(ctx, s.db, row.ID, store.PostStatusPublished, publishedAt, nil); err != nil {
+		if err != nil {
+			var validation *ValidationError
+			if errors.As(err, &validation) {
+				s.logger.Warn("scheduled post is missing valid custom fields", slog.String("post_id", row.ID))
+				continue
+			}
 			return promoted, err
+		}
+		if !changed {
+			continue
 		}
 		p, err := s.loadPost(ctx, row.ID)
 		if err != nil {
@@ -184,7 +166,58 @@ func (s *Service) PromoteScheduledPosts(ctx context.Context, now time.Time) ([]P
 		s.events.PostPublished(ctx, &p)
 		promoted = append(promoted, p)
 	}
-	return promoted, nil
+	return s.promoteDueWorkingDrafts(ctx, now, promoted)
+}
+
+func (s *Service) setValidatedStatus(ctx context.Context, id, status string, scheduled, expectedDue *time.Time) (bool, error) {
+	changed := false
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := checkReviewApproval(ctx, tx, id); err != nil {
+			return err
+		}
+		row, err := store.GetPostByID(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		published := row.PublishedAt
+		now := time.Now().UTC()
+		if status == store.PostStatusScheduled {
+			if row.Status == store.PostStatusPublished {
+				return &ValidationError{Fields: map[string]string{"status": scheduleNotAllowedMessage}}
+			}
+			if !scheduled.After(now) {
+				return &ValidationError{Fields: map[string]string{"scheduled_for": scheduleNotFutureMessage}}
+			}
+		} else {
+			if row.Status == store.PostStatusPublished {
+				return nil
+			}
+			if expectedDue != nil && (row.Status != store.PostStatusScheduled || row.ScheduledFor == nil || !row.ScheduledFor.Equal(*expectedDue)) {
+				return nil
+			}
+			if published == nil {
+				published = &now
+				if expectedDue != nil {
+					published = expectedDue
+				}
+			}
+		}
+		fields, err := reconcileCustomFields(ctx, tx, row.Kind, row.CustomFields, nil, true)
+		if err != nil {
+			return err
+		}
+		if fields != row.CustomFields {
+			if _, err := tx.ExecContext(ctx, `UPDATE posts SET custom_fields = ? WHERE id = ?`, fields, id); err != nil {
+				return err
+			}
+		}
+		if err := store.SetPostStatus(ctx, tx, id, status, published, scheduled); err != nil {
+			return err
+		}
+		changed = true
+		return recordAgentActivity(ctx, tx, id, status)
+	})
+	return changed && err == nil, err
 }
 
 // GetPostBySlugForPreview loads a post by slug regardless of its status, for
@@ -196,5 +229,5 @@ func (s *Service) GetPostBySlugForPreview(ctx context.Context, slug string) (Pos
 	if err != nil {
 		return Post{}, err
 	}
-	return s.hydrate(ctx, row, nil)
+	return hydratePost(ctx, s.db, row, nil)
 }

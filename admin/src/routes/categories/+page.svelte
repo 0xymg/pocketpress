@@ -136,7 +136,7 @@
 </script>
 
 <header class="mb-8 pt-2">
-	<h1 class="text-[32px] font-medium leading-9 text-stone-900">Categories</h1>
+	<h1 class="pp-page-title">Categories</h1>
 	<p class="mt-2 text-[13px] text-stone-500">Group your posts into topics.</p>
 </header>
 

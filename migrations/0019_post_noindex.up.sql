@@ -1,0 +1,1 @@
+ALTER TABLE posts ADD COLUMN seo_noindex INTEGER NOT NULL DEFAULT 0 CHECK (seo_noindex IN (0, 1));

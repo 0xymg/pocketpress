@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // Up returns the versions it applied, in the order applied. Calling Up
 // again on an up-to-date database is a no-op: it returns a nil slice.
 func Up(ctx context.Context, db *sql.DB) ([]string, error) {
+	if engine := Dialect(db); engine != SQLite {
+		return migrateExternal(ctx, db, engine)
+	}
 	if err := ensureMigrationsTable(ctx, db); err != nil {
 		return nil, err
 	}
@@ -65,6 +68,9 @@ func Up(ctx context.Context, db *sql.DB) ([]string, error) {
 // Down returns the version it rolled back, or "" if no migrations were
 // applied (nothing to do).
 func Down(ctx context.Context, db *sql.DB) (string, error) {
+	if Dialect(db) != SQLite {
+		return "", fmt.Errorf("network database migrations are forward-only")
+	}
 	if err := ensureMigrationsTable(ctx, db); err != nil {
 		return "", err
 	}
@@ -111,7 +117,7 @@ func ensureMigrationsTable(ctx context.Context, db *sql.DB) error {
 
 // appliedVersions returns the set of migration versions already recorded
 // in schema_migrations.
-func appliedVersions(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+func appliedVersions(ctx context.Context, db DBTX) (map[string]bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return nil, fmt.Errorf("query schema_migrations: %w", err)

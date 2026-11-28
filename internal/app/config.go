@@ -6,12 +6,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/pocketpress/pocketpress/internal/captcha"
+	"github.com/pocketpress/pocketpress/internal/invitemail"
 )
 
 // Config holds PocketPress runtime configuration loaded from environment
-// variables. Only the settings needed for Phase 1 (repository and
-// executable foundation) are represented here; later phases will extend
-// this struct as new subsystems (auth, storage, webhooks, ...) are added.
+// variables.
 type Config struct {
 	// Env is the runtime environment, e.g. "development" or "production".
 	// It controls the logging format (text vs JSON).
@@ -23,9 +24,16 @@ type Config struct {
 	// DataDir is the directory used for SQLite storage and uploaded files.
 	DataDir string
 
+	PostgresURL string
+	MySQLDSN    string
+	SetupToken  string
+
 	// PublicURL is the externally reachable base URL of this instance, if any.
 	// Optional; empty string means it was not configured.
 	PublicURL string
+
+	InvitationSMTP invitemail.Config
+	FormCaptcha    captcha.Config
 
 	// LogLevel is the minimum slog level to emit, e.g. "debug", "info",
 	// "warn" or "error".
@@ -34,8 +42,8 @@ type Config struct {
 	// AppSecret is the application secret (PP_APP_SECRET) used to sign
 	// preview tokens. When empty, an ephemeral random secret is generated at
 	// startup (see app.ResolvePreviewSecret) — fine for development, but
-	// preview tokens then do not survive a restart. Production fail-fast on a
-	// missing secret arrives in Phase 8.
+	// preview tokens then do not survive a restart. Production requires a
+	// configured secret.
 	AppSecret string
 
 	// EncryptionKey is the application encryption key (PP_ENCRYPTION_KEY) used
@@ -43,7 +51,7 @@ type Config struct {
 	// Any non-empty string is accepted (hashed to a 32-byte key). When empty,
 	// the key is derived from the resolved app secret instead — fine for
 	// development, but webhook secrets then do not survive a restart if the app
-	// secret is itself ephemeral. Production fail-fast arrives in Phase 8.
+	// secret is itself ephemeral. Production requires a configured key.
 	EncryptionKey string
 
 	// MaxUploadMB caps a single media upload's size, in megabytes (Phase 4).
@@ -126,10 +134,21 @@ const (
 // call Load, which wires it to os.Getenv.
 func LoadConfig(getenv func(string) string) Config {
 	return Config{
-		Env:              stringOrDefault(getenv(envPPEnv), defaultEnv),
-		HTTPAddr:         stringOrDefault(getenv(envPPHTTPAddr), defaultHTTPAddr),
-		DataDir:          stringOrDefault(getenv(envPPDataDir), defaultDataDir),
-		PublicURL:        getenv(envPPPublicURL),
+		Env:         stringOrDefault(getenv(envPPEnv), defaultEnv),
+		HTTPAddr:    stringOrDefault(getenv(envPPHTTPAddr), defaultHTTPAddr),
+		DataDir:     stringOrDefault(getenv(envPPDataDir), defaultDataDir),
+		PostgresURL: getenv("PP_POSTGRES_URL"),
+		MySQLDSN:    getenv("PP_MYSQL_DSN"),
+		SetupToken:  getenv("PP_SETUP_TOKEN"),
+		PublicURL:   getenv(envPPPublicURL),
+		FormCaptcha: captcha.Config{
+			Turnstile: captcha.Keys{SiteKey: strings.TrimSpace(getenv("PP_TURNSTILE_SITE_KEY")), SecretKey: strings.TrimSpace(getenv("PP_TURNSTILE_SECRET_KEY"))},
+			HCaptcha:  captcha.Keys{SiteKey: strings.TrimSpace(getenv("PP_HCAPTCHA_SITE_KEY")), SecretKey: strings.TrimSpace(getenv("PP_HCAPTCHA_SECRET_KEY"))},
+		},
+		InvitationSMTP: invitemail.Config{
+			Address: getenv("PP_SMTP_ADDR"), From: getenv("PP_SMTP_FROM"), TLSMode: getenv("PP_SMTP_TLS"),
+			Username: getenv("PP_SMTP_USERNAME"), Password: getenv("PP_SMTP_PASSWORD"),
+		},
 		LogLevel:         stringOrDefault(getenv(envPPLogLevel), defaultLogLevel),
 		AppSecret:        getenv(envPPAppSecret),
 		EncryptionKey:    getenv(envPPEncryptionKey),
@@ -163,6 +182,7 @@ func (c Config) IsProduction() bool {
 // broken endpoint at request time.
 //
 // It enforces, in order:
+//   - PP_ENV must be "development" or "production".
 //   - StorageDriver must be "local" or "s3"; an "s3" driver additionally
 //     requires every PP_S3_* connection setting other than region and
 //     force-path-style to be set.
@@ -173,6 +193,15 @@ func (c Config) IsProduction() bool {
 //     behavior implemented in the serve command, which generates ephemeral
 //     secrets instead.
 func (c Config) Validate() error {
+	if c.Env != defaultEnv && !c.IsProduction() {
+		return fmt.Errorf("%s must be development or production", envPPEnv)
+	}
+	if c.SetupToken != "" && (len(c.SetupToken) < 32 || c.EncryptionKey == "") {
+		return fmt.Errorf("PP_SETUP_TOKEN needs at least 32 characters and a configured PP_ENCRYPTION_KEY")
+	}
+	if err := c.FormCaptcha.Validate(); err != nil {
+		return err
+	}
 	if err := c.validateStorage(); err != nil {
 		return err
 	}

@@ -114,6 +114,18 @@ describe('Posts list', () => {
 		expect(screen.getByRole('link', { name: 'New post' })).toHaveAttribute('href', '/posts/new');
 	});
 
+	it('opens both import links from the post actions menu', async () => {
+		vi.stubGlobal('fetch', routedFetch({}));
+		render(Page);
+
+		expect(screen.queryByText('Import Markdown')).not.toBeInTheDocument();
+		const actions = screen.getByRole('button', { name: 'More post actions' });
+		await fireEvent.keyDown(actions, { key: 'Enter' });
+
+		expect(await screen.findByRole('menuitem', { name: 'Import Markdown' })).toHaveAttribute('href', '/posts/import');
+		expect(screen.getByRole('menuitem', { name: 'Import Ghost or WordPress' })).toHaveAttribute('href', '/posts/import/export');
+	});
+
 	it('requests status=draft when the status filter changes', async () => {
 		const fetchMock = routedFetch({});
 		vi.stubGlobal('fetch', fetchMock);
@@ -123,7 +135,7 @@ describe('Posts list', () => {
 			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
 		});
 
-		await fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Drafts' }));
 
 		await waitFor(() => {
 			const calledWithStatus = fetchMock.mock.calls.some(([reqUrl]) =>
@@ -188,6 +200,32 @@ describe('Posts list', () => {
 		);
 	});
 
+	it('keeps the latest search result when an older request finishes later', async () => {
+		let releaseOld = () => {};
+		const old = new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+			releaseOld = () => resolve(jsonResponse(200, true, defaultPostsResponse()));
+		});
+		const fallback = routedFetch({});
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).includes('search=first')) return old;
+			if (String(input).includes('search=second')) {
+				return jsonResponse(200, true, { ...defaultPostsResponse(), posts: [POST_B] });
+			}
+			return fallback(input);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+		await screen.findByText(POST_A.title);
+		const search = screen.getByLabelText('Search');
+		await fireEvent.input(search, { target: { value: 'first' } });
+		await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('search=first'))).toBe(true));
+		await fireEvent.input(search, { target: { value: 'second' } });
+		await screen.findByText(POST_B.title);
+		releaseOld();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByText(POST_A.title)).not.toBeInTheDocument();
+	});
+
 	it('duplicates a post and refreshes the list', async () => {
 		const fetchMock = routedFetch({});
 		vi.stubGlobal('fetch', fetchMock);
@@ -241,9 +279,9 @@ describe('Posts list', () => {
 			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
 		});
 
-		const statusSelect = screen.getByLabelText('Status') as HTMLSelectElement;
-		const optionValues = Array.from(statusSelect.options).map((option) => option.value);
-		expect(optionValues).toEqual(['all', 'draft', 'scheduled', 'published', 'archived']);
+		for (const name of ['All', 'Drafts', 'Scheduled', 'Published', 'Archived']) {
+			expect(screen.getByRole('button', { name })).toHaveAttribute('aria-pressed', String(name === 'All'));
+		}
 	});
 
 	it('shows distinct status badges for scheduled/published, and a scheduled date only for scheduled posts', async () => {

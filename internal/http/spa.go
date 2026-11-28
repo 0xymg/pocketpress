@@ -61,6 +61,10 @@ const immutableAssetPrefix = "/_app/immutable/"
 // on every rebuild). This keeps the app shell in lockstep with the binary's
 // startup-hashed CSP.
 func setSPACacheControl(h http.Header, urlPath string) {
+	// Sensitive routes already set a stricter policy before serving the shell.
+	if h.Get("Cache-Control") == "no-store" {
+		return
+	}
 	if strings.HasPrefix(urlPath, immutableAssetPrefix) {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
 		return

@@ -17,9 +17,16 @@ type Webhook struct {
 	URL             string
 	SecretEncrypted string // AES-256-GCM ciphertext, base64; never the raw secret
 	Events          []string
+	Filters         WebhookFilters
 	Active          bool
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+}
+
+// WebhookFilters stores stable taxonomy IDs. An empty group matches any post.
+type WebhookFilters struct {
+	CategoryIDs []string `json:"category_ids"`
+	TagIDs      []string `json:"tag_ids"`
 }
 
 // NewWebhook holds the fields CreateWebhook writes. ID and timestamps are set
@@ -29,6 +36,7 @@ type NewWebhook struct {
 	URL             string
 	SecretEncrypted string
 	Events          []string
+	Filters         WebhookFilters
 	Active          bool
 }
 
@@ -42,6 +50,10 @@ func CreateWebhook(ctx context.Context, db DBTX, in NewWebhook) (Webhook, error)
 	if err != nil {
 		return Webhook{}, err
 	}
+	filters, err := json.Marshal(in.Filters)
+	if err != nil {
+		return Webhook{}, fmt.Errorf("marshal webhook filters: %w", err)
+	}
 
 	now := time.Now().UTC()
 	w := Webhook{
@@ -50,15 +62,16 @@ func CreateWebhook(ctx context.Context, db DBTX, in NewWebhook) (Webhook, error)
 		URL:             in.URL,
 		SecretEncrypted: in.SecretEncrypted,
 		Events:          in.Events,
+		Filters:         in.Filters,
 		Active:          in.Active,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
 
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO webhooks (id, name, url, secret_encrypted, events, active, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.ID, w.Name, w.URL, w.SecretEncrypted, events, boolToInt(w.Active),
+		INSERT INTO webhooks (id, name, url, secret_encrypted, events, filters, active, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.Name, w.URL, w.SecretEncrypted, events, string(filters), boolToInt(w.Active),
 		formatTime(w.CreatedAt), formatTime(w.UpdatedAt),
 	)
 	if err != nil {
@@ -71,7 +84,7 @@ func CreateWebhook(ctx context.Context, db DBTX, in NewWebhook) (Webhook, error)
 // exists.
 func GetWebhookByID(ctx context.Context, db DBTX, id string) (Webhook, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, name, url, secret_encrypted, events, active, created_at, updated_at
+		SELECT id, name, url, secret_encrypted, events, filters, active, created_at, updated_at
 		FROM webhooks WHERE id = ?`, id)
 	return scanWebhook(row)
 }
@@ -80,7 +93,7 @@ func GetWebhookByID(ctx context.Context, db DBTX, id string) (Webhook, error) {
 // tiebreak for a stable order).
 func ListWebhooks(ctx context.Context, db DBTX) ([]Webhook, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, name, url, secret_encrypted, events, active, created_at, updated_at
+		SELECT id, name, url, secret_encrypted, events, filters, active, created_at, updated_at
 		FROM webhooks ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query webhooks: %w", err)
@@ -88,13 +101,11 @@ func ListWebhooks(ctx context.Context, db DBTX) ([]Webhook, error) {
 	return scanWebhooks(rows)
 }
 
-// ListActiveWebhooks returns every active webhook. The dispatcher filters the
-// result by event membership in Go (the events column is a JSON array, so a
-// per-event SQL predicate would need the JSON1 extension); the set of
-// webhooks is small, so an in-memory filter is the boring, portable choice.
+// ListActiveWebhooks returns every active webhook. The dispatcher checks
+// event and taxonomy subscriptions in Go.
 func ListActiveWebhooks(ctx context.Context, db DBTX) ([]Webhook, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, name, url, secret_encrypted, events, active, created_at, updated_at
+		SELECT id, name, url, secret_encrypted, events, filters, active, created_at, updated_at
 		FROM webhooks WHERE active = 1 ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query active webhooks: %w", err)
@@ -106,11 +117,11 @@ func ListActiveWebhooks(ctx context.Context, db DBTX) ([]Webhook, error) {
 // (the service loads the existing row, applies the partial patch, and passes
 // the final values here).
 type WebhookUpdate struct {
-	Name            string
-	URL             string
-	SecretEncrypted string
-	Events          []string
-	Active          bool
+	Name    string
+	URL     string
+	Events  []string
+	Filters WebhookFilters
+	Active  bool
 }
 
 // UpdateWebhook overwrites a webhook's editable columns and bumps updated_at.
@@ -120,10 +131,14 @@ func UpdateWebhook(ctx context.Context, db DBTX, id string, in WebhookUpdate) er
 	if err != nil {
 		return err
 	}
+	filters, err := json.Marshal(in.Filters)
+	if err != nil {
+		return fmt.Errorf("marshal webhook filters: %w", err)
+	}
 	res, err := db.ExecContext(ctx, `
-		UPDATE webhooks SET name = ?, url = ?, secret_encrypted = ?, events = ?, active = ?, updated_at = ?
+		UPDATE webhooks SET name = ?, url = ?, events = ?, filters = ?, active = ?, updated_at = ?
 		WHERE id = ?`,
-		in.Name, in.URL, in.SecretEncrypted, events, boolToInt(in.Active),
+		in.Name, in.URL, events, string(filters), boolToInt(in.Active),
 		formatTime(time.Now().UTC()), id,
 	)
 	if err != nil {
@@ -177,11 +192,12 @@ func scanWebhook(row rowScanner) (Webhook, error) {
 	var (
 		w         Webhook
 		events    string
+		filters   string
 		active    int
 		createdAt string
 		updatedAt string
 	)
-	err := row.Scan(&w.ID, &w.Name, &w.URL, &w.SecretEncrypted, &events, &active, &createdAt, &updatedAt)
+	err := row.Scan(&w.ID, &w.Name, &w.URL, &w.SecretEncrypted, &events, &filters, &active, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Webhook{}, ErrNotFound
 	}
@@ -192,6 +208,9 @@ func scanWebhook(row rowScanner) (Webhook, error) {
 	w.Active = active != 0
 	if w.Events, err = unmarshalEvents(events); err != nil {
 		return Webhook{}, err
+	}
+	if err := json.Unmarshal([]byte(filters), &w.Filters); err != nil {
+		return Webhook{}, fmt.Errorf("unmarshal webhook filters: %w", err)
 	}
 	if w.CreatedAt, err = parseTime(createdAt); err != nil {
 		return Webhook{}, err

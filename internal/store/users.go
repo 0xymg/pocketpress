@@ -52,7 +52,7 @@ type NewUser struct {
 // pre-flight GetUserByEmail — this package does not layer a sentinel error
 // on top of the raw SQLite error here, to avoid hiding which constraint
 // fired.
-func CreateUser(ctx context.Context, db *sql.DB, in NewUser) (User, error) {
+func CreateUser(ctx context.Context, db DBTX, in NewUser) (User, error) {
 	id, err := newID()
 	if err != nil {
 		return User{}, err
@@ -87,11 +87,11 @@ func CreateUser(ctx context.Context, db *sql.DB, in NewUser) (User, error) {
 // GetUserByEmail looks up a user by email. The comparison is
 // case-insensitive because the users.email column is declared
 // COLLATE NOCASE. Returns ErrNotFound if no user has that email.
-func GetUserByEmail(ctx context.Context, db *sql.DB, email string) (User, error) {
+func GetUserByEmail(ctx context.Context, db DBTX, email string) (User, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, name, role, avatar, active, last_login_at, created_at, updated_at
 		FROM users
-		WHERE email = ?`,
+		WHERE LOWER(email) = LOWER(?)`,
 		email,
 	)
 	return scanUser(row)
@@ -99,7 +99,7 @@ func GetUserByEmail(ctx context.Context, db *sql.DB, email string) (User, error)
 
 // GetUserByID looks up a user by ID. Returns ErrNotFound if no such user
 // exists.
-func GetUserByID(ctx context.Context, db *sql.DB, id string) (User, error) {
+func GetUserByID(ctx context.Context, db DBTX, id string) (User, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, email, password_hash, name, role, avatar, active, last_login_at, created_at, updated_at
 		FROM users
@@ -111,7 +111,7 @@ func GetUserByID(ctx context.Context, db *sql.DB, id string) (User, error) {
 
 // UpdateUserLastLogin sets last_login_at for the given user to when.
 // Returns ErrNotFound if no such user exists.
-func UpdateUserLastLogin(ctx context.Context, db *sql.DB, id string, when time.Time) error {
+func UpdateUserLastLogin(ctx context.Context, db DBTX, id string, when time.Time) error {
 	res, err := db.ExecContext(ctx,
 		`UPDATE users SET last_login_at = ? WHERE id = ?`,
 		formatTime(when), id,

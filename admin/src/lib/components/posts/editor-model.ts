@@ -85,7 +85,8 @@ export type BlockAction =
 	| 'bullet'
 	| 'number'
 	| 'hr'
-	| 'image';
+	| 'image'
+	| 'form';
 
 export interface BlockMenuItem {
 	action: BlockAction;
@@ -111,7 +112,8 @@ export const BLOCK_MENU: BlockMenuGroup[] = [
 			{ action: 'quote', label: 'Blockquote', keywords: ['quote'] },
 			{ action: 'code', label: 'Code block', keywords: ['code', 'pre'] },
 			{ action: 'hr', label: 'Horizontal Rule', keywords: ['divider', 'hr', 'line'] },
-			{ action: 'image', label: 'Image', keywords: ['img', 'photo', 'upload', 'media'] }
+			{ action: 'image', label: 'Image', keywords: ['img', 'photo', 'upload', 'media'] },
+			{ action: 'form', label: 'Form', keywords: ['embed', 'survey', 'signup'] }
 		]
 	},
 	{

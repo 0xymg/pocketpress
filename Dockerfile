@@ -2,13 +2,13 @@
 #
 # PocketPress multi-stage build.
 #
-# Stage 1 builds the React admin SPA. Stage 2 embeds that build into a
+# Stage 1 builds the Svelte admin SPA. Stage 2 embeds that build into a
 # static, CGO-free Go binary. The final stage ships only the binary on a
 # minimal Alpine base with a non-root user.
 #
 # Usage:
 #   docker build -t pocketpress/pocketpress .
-#   docker run -p 8090:8090 -v pocketpress_data:/app/data pocketpress/pocketpress
+#   docker run -e PP_ENV=development -p 127.0.0.1:8090:8090 -v pocketpress_data:/app/data pocketpress/pocketpress
 
 # ---- Stage 1: build the admin SPA ----
 FROM node:22-alpine AS admin-builder

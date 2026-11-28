@@ -4,9 +4,12 @@
 .git
 .github
 
-# Node dependencies and admin build output (rebuilt in the admin-builder stage)
-admin/node_modules
-admin/dist
+# Host dependencies, builds and test output
+**/node_modules
+**/dist
+e2e/test-results
+e2e/playwright-report
+sdk/*.tgz
 
 # Compiled Go binary and build dirs
 pocketpress
@@ -22,7 +25,6 @@ pp_data/
 # Environment and local files
 .env
 .env.*
-!.env.example
 
 # Editor / OS cruft
 .idea/

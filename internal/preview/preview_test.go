@@ -1,10 +1,40 @@
 package preview
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestVerifyRejectsAlternativeBase64Encodings(t *testing.T) {
+	tk := New(testSecret)
+	now := time.Unix(1700000000, 0).UTC()
+	token, _ := tk.Mint("post-123", now)
+	parts := strings.Split(token, ".")
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	for i := range parts {
+		original, err := base64.RawURLEncoding.DecodeString(parts[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutated := append([]string(nil), parts...)
+		last := len(parts[i]) - 1
+		index := strings.IndexByte(alphabet, parts[i][last])
+		mutated[i] = parts[i][:last] + string(alphabet[index+1])
+		decoded, err := base64.RawURLEncoding.DecodeString(mutated[i])
+		if err != nil || string(decoded) != string(original) {
+			t.Fatal("fixture did not produce an equivalent non-canonical encoding")
+		}
+		if _, err := tk.Verify(strings.Join(mutated, "."), now); err != ErrInvalidToken {
+			t.Fatalf("segment %d accepted changed encoding: %v", i, err)
+		}
+		mutated[i] = parts[i] + "\n"
+		if _, err := tk.Verify(strings.Join(mutated, "."), now); err != ErrInvalidToken {
+			t.Fatalf("segment %d accepted embedded newline: %v", i, err)
+		}
+	}
+}
 
 var testSecret = []byte("preview-unit-test-secret")
 

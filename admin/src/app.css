@@ -1,41 +1,32 @@
 @import 'tailwindcss';
 
+@custom-variant compact (&:where([data-admin-density="compact"] *));
+
 /*
  * PocketPress admin theme.
- *
- * Design tokens adapted from @payloadcms/ui v3.87.0 (MIT, © Payload CMS, Inc.).
- * The elevation-based neutral scale, success/error/warning ramps, spacing base,
- * border widths, radii and the body/mono font stacks below are mirrored from
- * that package's dist/scss (colors.scss, app.scss, type.scss, vars.scss) so the
- * admin reads like Payload's own panel. Light theme only. The commercial
- * "Suisse Intl" face Payload ships is NOT bundled — we use Payload's exact
- * system-font fallback stack instead.
+ * Token structure adapted from @payloadcms/ui v3.87.0 (MIT, © Payload CMS, Inc.).
  */
-
-/* ------------------------------------------------------------------ *
- * Payload raw tokens (from colors.scss / app.scss / vars.scss)
- * ------------------------------------------------------------------ */
 :root {
 	/* Neutral base ramp (colors.scss --color-base-*) */
 	--color-base-0: rgb(255, 255, 255);
-	--color-base-50: rgb(245, 245, 245);
-	--color-base-100: rgb(235, 235, 235);
-	--color-base-150: rgb(221, 221, 221);
-	--color-base-200: rgb(208, 208, 208);
+	--color-base-50: rgb(248, 248, 248);
+	--color-base-100: rgb(240, 240, 240);
+	--color-base-150: rgb(229, 229, 229);
+	--color-base-200: rgb(216, 216, 216);
 	--color-base-250: rgb(195, 195, 195);
 	--color-base-300: rgb(181, 181, 181);
-	--color-base-350: rgb(168, 168, 168);
-	--color-base-400: rgb(154, 154, 154);
-	--color-base-450: rgb(141, 141, 141);
-	--color-base-500: rgb(128, 128, 128);
-	--color-base-550: rgb(114, 114, 114);
-	--color-base-600: rgb(101, 101, 101);
-	--color-base-650: rgb(87, 87, 87);
-	--color-base-700: rgb(74, 74, 74);
-	--color-base-750: rgb(60, 60, 60);
-	--color-base-800: rgb(47, 47, 47);
-	--color-base-850: rgb(34, 34, 34);
-	--color-base-900: rgb(20, 20, 20);
+	--color-base-350: rgb(162, 162, 162);
+	--color-base-400: rgb(133, 133, 133);
+	--color-base-450: rgb(122, 122, 122);
+	--color-base-500: rgb(102, 102, 102);
+	--color-base-550: rgb(89, 89, 89);
+	--color-base-600: rgb(79, 79, 79);
+	--color-base-650: rgb(70, 70, 70);
+	--color-base-700: rgb(58, 58, 58);
+	--color-base-750: rgb(46, 46, 46);
+	--color-base-800: rgb(28, 28, 28);
+	--color-base-850: rgb(24, 24, 24);
+	--color-base-900: rgb(18, 18, 18);
 	--color-base-950: rgb(7, 7, 7);
 	--color-base-1000: rgb(0, 0, 0);
 
@@ -116,20 +107,26 @@
 
 	/* Metrics (app.scss / vars.scss) */
 	--base-body-size: 13px;
-	--nav-width: 275px;
+	--nav-width: 216px;
 	--app-header-height: 3.5rem;
-	--style-radius-s: 3px;
-	--style-radius-m: 4px;
-	--style-radius-l: 8px;
+	--workspace-inset: 0.75rem;
+	--control-height: 2rem;
+	--control-height-sm: 1.875rem;
+	--control-height-lg: 2.375rem;
+	--field-height: 2.25rem;
+	--control-font-size: 13px;
+	--style-radius-s: 5px;
+	--style-radius-m: 6px;
+	--style-radius-l: 9px;
 	--style-stroke-width: 1px;
 
-	/* Font stacks (app.scss --font-body / --font-mono; Suisse Intl fallback) */
+	/* System fallbacks keep the self-hosted admin independent of font services. */
 	--font-body:
-		-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-	--font-mono: 'SF Mono', Menlo, Consolas, Monaco, monospace;
+		Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+	--font-mono: 'SFMono-Regular', 'SF Mono', Menlo, Consolas, Monaco, monospace;
 
-	/* ---- shadcn-svelte token bridge, remapped onto Payload tokens ---- */
-	--radius: 4px;
+	/* Shared controls and workspace surfaces. */
+	--radius: 7px;
 
 	--background: var(--theme-elevation-0);
 	--foreground: var(--theme-elevation-800);
@@ -140,8 +137,18 @@
 	--popover: var(--theme-elevation-0);
 	--popover-foreground: var(--theme-elevation-800);
 
-	/* Payload primary action = dark elevation button */
-	--primary: var(--theme-elevation-800);
+	--primary: #202124;
+	--primary-hover: #383838;
+	--primary-soft: #ebeced;
+	--workspace: #fcfcfc;
+	--chrome: color-mix(in srgb, var(--workspace) 72%, var(--theme-elevation-200));
+	--control-surface: var(--card);
+	--control-hover: var(--theme-elevation-50);
+	--control-border: var(--theme-elevation-150);
+	--control-border-hover: var(--theme-elevation-250);
+	--button-radius: 7px;
+	--button-shadow: inset 0 1px 0 rgb(255 255 255 / 60%), 0 1px 2px rgb(0 0 0 / 6%);
+	--button-primary-shadow: inset 0 1px 0 rgb(255 255 255 / 16%), 0 1px 2px rgb(0 0 0 / 18%);
 	--primary-foreground: var(--theme-elevation-0);
 
 	--secondary: var(--theme-elevation-100);
@@ -150,15 +157,190 @@
 	--muted: var(--theme-elevation-50);
 	--muted-foreground: var(--theme-elevation-500);
 
-	--accent: var(--theme-elevation-50);
-	--accent-foreground: var(--theme-elevation-800);
+	--accent: var(--primary-soft);
+	--accent-foreground: var(--primary);
 
 	--destructive: var(--theme-error-500);
 	--destructive-foreground: var(--theme-elevation-0);
 
 	--border: var(--theme-elevation-150);
 	--input: var(--theme-elevation-150);
-	--ring: var(--theme-elevation-400);
+	--ring: var(--primary);
+}
+
+:root[data-admin-theme="violet"] {
+	--color-base-50: rgb(247, 247, 251);
+	--color-base-100: rgb(238, 238, 246);
+	--color-base-150: rgb(226, 227, 237);
+	--color-base-200: rgb(213, 214, 226);
+	--color-base-250: rgb(192, 193, 209);
+	--color-base-300: rgb(177, 178, 196);
+	--color-base-350: rgb(158, 159, 178);
+	--color-base-400: rgb(129, 131, 151);
+	--color-base-450: rgb(118, 120, 143);
+	--color-base-500: rgb(100, 103, 124);
+	--color-base-550: rgb(87, 90, 111);
+	--color-base-600: rgb(77, 80, 101);
+	--color-base-650: rgb(68, 71, 92);
+	--color-base-700: rgb(56, 59, 81);
+	--color-base-750: rgb(43, 46, 68);
+	--color-base-800: rgb(27, 30, 51);
+	--color-base-850: rgb(23, 25, 43);
+	--color-base-900: rgb(17, 19, 34);
+	--primary: #5140c6;
+	--primary-hover: #4030a8;
+	--primary-soft: #efedff;
+	--workspace: #f5f5fa;
+}
+
+:root[data-admin-theme="ocean"] {
+	--color-base-50: #f2f7fc;
+	--color-base-100: #e5eff7;
+	--color-base-150: #d8e4ef;
+	--color-base-250: #b8cbdc;
+	--primary: #215d8b;
+	--primary-hover: #18486e;
+	--primary-soft: #e2eff9;
+	--workspace: #f1f6fa;
+}
+
+:root[data-admin-theme="forest"] {
+	--color-base-50: #f3f8f4;
+	--color-base-100: #e6efe8;
+	--color-base-150: #d8e6dc;
+	--color-base-250: #bccfc0;
+	--primary: #276247;
+	--primary-hover: #1c4935;
+	--primary-soft: #e3efe5;
+	--workspace: #f2f7f3;
+}
+
+:root[data-admin-theme="sand"] {
+	--color-base-50: #fbf7ef;
+	--color-base-100: #f4ebdd;
+	--color-base-150: #eae0cf;
+	--color-base-250: #cebaa0;
+	--primary: #79511d;
+	--primary-hover: #5f3d14;
+	--primary-soft: #f4e9d6;
+	--workspace: #faf6ee;
+}
+
+:root[data-admin-theme="rose"] {
+	--color-base-50: #fcf3f6;
+	--color-base-100: #f6e7ec;
+	--color-base-150: #efdbe3;
+	--color-base-250: #d9bdca;
+	--primary: #913f59;
+	--primary-hover: #753147;
+	--primary-soft: #f7e5ec;
+	--workspace: #faf3f6;
+}
+
+:root[data-admin-mode="dark"] {
+	color-scheme: dark;
+	--color-base-0: #151515;
+	--color-base-50: #1a1a1b;
+	--color-base-100: #202021;
+	--color-base-150: #2a2a2b;
+	--color-base-200: #343435;
+	--color-base-250: #49494d;
+	--color-base-300: #656565;
+	--color-base-350: #777;
+	--color-base-400: #959595;
+	--color-base-450: #a1a1a1;
+	--color-base-500: #adadad;
+	--color-base-550: #b8b8b8;
+	--color-base-600: #c2c2c2;
+	--color-base-650: #ccc;
+	--color-base-700: #d7d7d7;
+	--color-base-750: #e4e4e4;
+	--color-base-800: #efefef;
+	--color-base-850: #f2f2f2;
+	--color-base-900: #f5f5f5;
+	--color-base-950: #f9f9f9;
+	--color-base-1000: #fff;
+	--color-success-50: #192832;
+	--color-success-100: #1e2e39;
+	--color-success-150: #263e4d;
+	--color-success-200: #335365;
+	--color-success-400: #67b9e0;
+	--color-success-500: #76c7ef;
+	--color-success-700: #9cd4ef;
+	--color-success-800: #b1dff5;
+	--color-success-900: #d0efff;
+	--color-warning-50: #2c2419;
+	--color-warning-100: #3a2d1c;
+	--color-warning-150: #4b3924;
+	--color-warning-200: #6b4d2b;
+	--color-warning-700: #e1ad72;
+	--color-warning-800: #f0c58e;
+	--color-warning-900: #f7deb9;
+	--color-error-50: #312021;
+	--color-error-100: #3d2324;
+	--color-error-150: #4d2b2c;
+	--color-error-200: #653436;
+	--color-error-500: #a73739;
+	--color-error-600: #912d2f;
+	--color-error-800: #ffc0bd;
+	--destructive: #ff9b96;
+	--popover: #191919;
+	--input: var(--color-base-200);
+	--theme-input-bg: #101010;
+	--theme-overlay: rgb(0 0 0 / 70%);
+	--workspace: #111111;
+	--chrome: #080808;
+	--control-surface: #191919;
+	--control-hover: #222222;
+	--control-border: #333334;
+	--control-border-hover: #49494d;
+	--button-shadow: inset 0 1px 0 rgb(255 255 255 / 5%), 0 1px 2px rgb(0 0 0 / 26%);
+	--button-primary-shadow: inset 0 1px 0 rgb(255 255 255 / 85%), 0 1px 2px rgb(0 0 0 / 28%);
+	--primary: #f4f4f5;
+	--primary-hover: #dedee1;
+	--primary-soft: #202022;
+	--primary-foreground: #111112;
+}
+
+:root[data-admin-mode="dark"][data-admin-theme="violet"] {
+	--primary: #c5b8ff;
+	--primary-hover: #ad9bf6;
+	--primary-soft: #37304c;
+}
+
+:root[data-admin-mode="dark"][data-admin-theme="ocean"] {
+	--primary: #96cef6;
+	--primary-hover: #77b4e3;
+	--primary-soft: #233746;
+}
+
+:root[data-admin-mode="dark"][data-admin-theme="forest"] {
+	--primary: #a4d6b2;
+	--primary-hover: #8fbe9d;
+	--primary-soft: #273b30;
+}
+
+:root[data-admin-mode="dark"][data-admin-theme="sand"] {
+	--primary: #e8c99f;
+	--primary-hover: #d3ad7a;
+	--primary-soft: #40352a;
+}
+
+:root[data-admin-mode="dark"][data-admin-theme="rose"] {
+	--primary: #efadc4;
+	--primary-hover: #da96af;
+	--primary-soft: #442d38;
+}
+
+:root[data-admin-density="compact"] {
+	--nav-width: 176px;
+	--app-header-height: 3.125rem;
+	--workspace-inset: 0.5rem;
+	--control-height: 1.875rem;
+	--control-height-sm: 1.75rem;
+	--control-height-lg: 2.25rem;
+	--field-height: 2.125rem;
+	--control-font-size: 12px;
 }
 
 @theme inline {
@@ -166,7 +348,14 @@
 	--font-mono: var(--font-mono);
 
 	--color-background: var(--background);
+	--color-workspace: var(--workspace);
+	--color-chrome: var(--chrome);
+	--color-primary-hover: var(--primary-hover);
 	--color-foreground: var(--foreground);
+	--color-control: var(--control-surface);
+	--color-control-hover: var(--control-hover);
+	--color-control-border: var(--control-border);
+	--color-control-border-hover: var(--control-border-hover);
 
 	--color-card: var(--card);
 	--color-card-foreground: var(--card-foreground);
@@ -193,11 +382,14 @@
 	--color-input: var(--input);
 	--color-ring: var(--ring);
 
-	/* Radius scale — Payload is near-square (3–8px) */
+	/* Shared corner radius scale. */
 	--radius-sm: var(--style-radius-s);
 	--radius-md: var(--style-radius-m);
-	--radius-lg: var(--style-radius-m);
+	--radius-lg: var(--style-radius-l);
 	--radius-xl: var(--style-radius-l);
+	--radius-button: var(--button-radius);
+	--shadow-button: var(--button-shadow);
+	--shadow-button-primary: var(--button-primary-shadow);
 
 	/*
 	 * Re-point Tailwind's built-in palettes onto Payload's ramps. The existing
@@ -243,6 +435,19 @@
 	--color-red-800: var(--color-error-800);
 }
 
+@layer components {
+	.pp-page-title {
+		color: var(--foreground);
+		font-size: 1.75rem;
+		line-height: 1.2;
+		font-weight: 600;
+		letter-spacing: -0.04em;
+	}
+	[data-admin-density="compact"] .pp-page-title {
+		font-size: 1.375rem;
+	}
+}
+
 @layer base {
 	* {
 		@apply border-border outline-ring/50;
@@ -254,6 +459,7 @@
 
 	body {
 		@apply bg-background text-foreground;
+		font-variant-numeric: lining-nums;
 		font-family: var(--font-body);
 		-webkit-font-smoothing: antialiased;
 	}
@@ -350,9 +556,80 @@
 .pp-editor-content .pp-underline.pp-strikethrough {
 	text-decoration: underline line-through;
 }
+.pp-editor-content .pp-editor-image {
+	display: flex;
+	justify-content: flex-start;
+	width: 100%;
+	outline: none;
+	pointer-events: none;
+}
+.pp-editor-content .pp-editor-image[data-alignment="center"] {
+	justify-content: center;
+}
+.pp-editor-content .pp-editor-image[data-alignment="right"] {
+	justify-content: flex-end;
+}
+.pp-editor-content .pp-editor-image-frame {
+	position: relative;
+	display: block;
+	width: fit-content;
+	min-width: 0;
+	max-width: 100%;
+	margin: 0.5rem 0;
+}
 .pp-editor-content .pp-editor-image img {
+	display: block;
 	max-width: 100%;
 	height: auto;
 	border-radius: var(--style-radius-s);
-	margin: 0.5rem 0;
+	cursor: pointer;
+	pointer-events: auto;
+}
+.pp-editor-content .pp-editor-image:is(:focus-visible, [data-selected]) img {
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
+}
+.pp-editor-content .pp-image-resize-handle {
+	display: none;
+	position: absolute;
+	z-index: 7;
+	width: 1.5rem;
+	height: 1.5rem;
+	place-items: center;
+	pointer-events: auto;
+	touch-action: none;
+	user-select: none;
+}
+.pp-editor-content .pp-editor-image[data-selected] .pp-image-resize-handle {
+	display: grid;
+}
+.pp-editor-content .pp-image-resize-handle::before {
+	content: '';
+	width: 0.625rem;
+	height: 0.625rem;
+	border: 1px solid var(--primary-foreground);
+	border-radius: 2px;
+	background: var(--primary);
+	box-shadow: 0 0 0 1px var(--primary);
+}
+.pp-editor-content .pp-image-resize-handle:is(:hover, :active)::before {
+	transform: scale(1.25);
+}
+.pp-editor-content .pp-image-resize-handle[data-resize-corner^='top'] {
+	top: -0.75rem;
+}
+.pp-editor-content .pp-image-resize-handle[data-resize-corner^='bottom'] {
+	bottom: -0.75rem;
+}
+.pp-editor-content .pp-image-resize-handle[data-resize-corner$='left'] {
+	left: -0.75rem;
+}
+.pp-editor-content .pp-image-resize-handle[data-resize-corner$='right'] {
+	right: -0.75rem;
+}
+.pp-editor-content .pp-image-resize-handle:is([data-resize-corner='top-left'], [data-resize-corner='bottom-right']) {
+	cursor: nwse-resize;
+}
+.pp-editor-content .pp-image-resize-handle:is([data-resize-corner='top-right'], [data-resize-corner='bottom-left']) {
+	cursor: nesw-resize;
 }

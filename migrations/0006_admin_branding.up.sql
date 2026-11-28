@@ -1,0 +1,1 @@
+ALTER TABLE settings ADD COLUMN admin_logo TEXT REFERENCES media(id) ON DELETE SET NULL;

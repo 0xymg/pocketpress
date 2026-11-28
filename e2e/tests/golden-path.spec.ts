@@ -49,7 +49,7 @@ test.afterAll(async () => {
 });
 
 function dashboardCount(page: import('@playwright/test').Page, label: string) {
-  return page.locator(`p:text-is("${label}") + p`);
+  return page.locator(`dt:text-is("${label}") + dd`);
 }
 
 test('golden path: setup → CRUD → publish → public API → webhook → edit → revision → unpublish → 404', async ({
@@ -71,6 +71,8 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     await page.waitForURL(/\/setup$/);
     await expect(page.getByRole('heading', { name: 'Set up PocketPress' })).toBeVisible();
 
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
     await page.getByLabel('Site name').fill(SITE_NAME);
     await page.getByLabel('Site URL').fill(SITE_URL);
     await page.getByLabel('Owner name').fill(OWNER_NAME);
@@ -81,7 +83,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
 
     // Setup creates the owner, signs them in, and lands on /posts/new
     // (plan section 9 "First-run setup"). PostEditor.svelte has its own
-    // Payload-style document header — leave it via the "Posts" breadcrumb
+    // document header — leave it via the "Posts" breadcrumb
     // (scoped to the breadcrumb nav so it doesn't collide with the sidebar's
     // "Posts" link) to reach a screen where we assert we're signed in.
     await page.waitForURL(/\/posts\/new$/);
@@ -90,7 +92,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
       .getByRole('link', { name: 'Posts' })
       .click();
     await page.waitForURL(/\/posts$/);
-    await expect(page.getByRole('button', { name: /Logout/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
 
     // Sanity: a fresh instance's dashboard shows zero everything.
     await page.getByRole('link', { name: 'Dashboard' }).click();
@@ -99,7 +101,34 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     await expect(dashboardCount(page, 'Published')).toHaveText('0');
   });
 
+  await test.step('1b) log out, reject an invalid password, then sign back in', async () => {
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    await page.getByRole('menuitem', { name: 'Log out' }).click();
+    await page.waitForURL(/\/login$/);
+    await page.getByLabel('Email', { exact: true }).fill(OWNER_EMAIL);
+    await page.getByLabel('Password', { exact: true }).fill('incorrect-password');
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await expect(page.getByRole('alert')).toHaveText('Invalid email or password');
+    await expect(page).toHaveURL(/\/login$/);
+
+    await page.getByLabel('Password', { exact: true }).fill(OWNER_PASSWORD);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.waitForURL(/\/$/);
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible();
+  });
+
+  await test.step('1c) configure the frontend post URL template in API & Preview', async () => {
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    await page.getByRole('link', { name: 'API & Preview' }).click();
+    await page.waitForURL(/\/settings\/api$/);
+    await page.getByLabel('Post URL template', { exact: true }).fill('https://product.example.com/blog/{slug}');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('link', { name: 'RSS feed', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Sitemap', exact: true })).toBeVisible();
+  });
+
   await test.step('2) create category "News" and tag "release" via their pages', async () => {
+    await page.getByRole('button', { name: 'Toggle Posts submenu' }).click();
     await page.getByRole('link', { name: 'Categories' }).click();
     await page.waitForURL(/\/categories$/);
     await page.getByLabel('Name').fill(CATEGORY_NAME);
@@ -116,6 +145,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
   });
 
   await test.step('3) create webhook via /settings/webhooks and capture the one-time secret', async () => {
+    await page.getByRole('button', { name: 'Toggle Settings submenu' }).click();
     await page.getByRole('link', { name: 'Webhooks' }).click();
     await page.waitForURL(/\/settings\/webhooks$/);
 
@@ -138,9 +168,9 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
   });
 
   await test.step('4) new post: title, paragraph, inline image, category+tag+cover, save', async () => {
-    await page.getByRole('link', { name: 'Posts' }).click();
+    await page.getByRole('link', { name: 'Posts', exact: true }).click();
     await page.waitForURL(/\/posts$/);
-    await page.getByRole('link', { name: 'New post' }).click();
+    await page.getByRole('link', { name: 'New post', exact: true }).click();
     await page.waitForURL(/\/posts\/new$/);
 
     await page.getByLabel('Title', { exact: true }).fill(POST_TITLE);
@@ -194,7 +224,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     await expect(mediaDialog).toBeHidden();
     await expect(page.getByRole('button', { name: 'Change cover image' })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByRole('button', { name: 'Save draft', exact: true }).click();
     // /posts/new -> /posts/{id} swaps to a different route component
     // (routes/posts/new vs routes/posts/[id]), so PostEditor remounts here
     // and its local `savedAt` toast resets — assert the freshly-loaded post
@@ -202,7 +232,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     await page.waitForURL(/\/posts\/(?!new$)[^/]+$/);
     await expect(page.getByLabel('Title', { exact: true })).toHaveValue(POST_TITLE);
     // Draft doc-controls: Save + the primary "Publish" button (secondary actions
-    // like Schedule/Archive/Delete now live in the "..." menu, Payload-style).
+    // like Schedule/Archive/Delete now live in the "..." menu in the Publish panel).
     await expect(page.getByRole('button', { name: 'Publish', exact: true })).toBeVisible();
 
     // Sanity: media library lists the upload. Leave the editor via the
@@ -258,6 +288,18 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     expect(body.cover_image.url).toContain('/api/files/');
   });
 
+  await test.step('6b) RSS, Atom and sitemap expose the published frontend URL', async () => {
+    for (const endpoint of ['feed.xml', 'atom.xml', 'sitemap.xml']) {
+      const res = await request.get(`/api/v1/${endpoint}`);
+      expect(res.ok()).toBe(true);
+      expect(await res.text()).toContain(`https://product.example.com/blog/${POST_SLUG}`);
+      const etag = res.headers()['etag'];
+      expect(etag).toBeTruthy();
+      const cached = await request.get(`/api/v1/${endpoint}`, { headers: { 'If-None-Match': etag } });
+      expect(cached.status()).toBe(304);
+    }
+  });
+
   await test.step('7) poll the webhook receiver for a validly-signed post.published delivery', async () => {
     // The delivery worker (internal/webhook/worker.go) ticks every 5s; allow
     // up to three ticks.
@@ -283,10 +325,22 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     expect(payload.data.post.status).toBe('published');
   });
 
-  await test.step('8) edit the post title and save', async () => {
+  await test.step('8) save a working draft, review it, and publish the update', async () => {
+    const editorURL = page.url();
     await page.getByLabel('Title', { exact: true }).fill(POST_TITLE_EDITED);
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(page.getByText(/^Saved \d{2}:\d{2}$/)).toBeVisible();
+    await page.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Publish changes', exact: true })).toBeEnabled();
+    const liveTitle = async () => (await (await request.get(`/api/v1/posts/${POST_SLUG}`)).json()).data.title;
+    expect(await liveTitle()).toBe(POST_TITLE);
+    await page.getByRole('button', { name: 'Submit for review' }).click();
+    await expect(page.getByText('Awaiting review', { exact: true })).toBeVisible();
+    await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Review queue' }).click();
+    await page.getByRole('button', { name: 'View draft' }).click();
+    await expect(page.getByRole('button', { name: /Pre-publish checks/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Approve and publish' }).click();
+    await expect.poll(liveTitle).toBe(POST_TITLE_EDITED);
+    await page.goto(editorURL);
+    await expect(page.getByLabel('Title', { exact: true })).toHaveValue(POST_TITLE_EDITED);
   });
 
   await test.step('9) confirm a revision exists (sqlite3 CLI against the temp data dir)', async () => {
@@ -327,4 +381,104 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     const body = await res.json();
     expect(body.error.code).toBe('post_not_found');
   });
+
+  await test.step('12) feeds and sitemap remove the unpublished post', async () => {
+    for (const endpoint of ['feed.xml', 'atom.xml', 'sitemap.xml']) {
+      const res = await request.get(`/api/v1/${endpoint}`);
+      expect(res.ok()).toBe(true);
+      expect(await res.text()).not.toContain(`https://product.example.com/blog/${POST_SLUG}`);
+    }
+  });
+});
+
+test('Markdown import: preview is read-only, confirmation creates an editable draft', async ({ page, request }) => {
+  const setupStatus = await (await request.get('/api/admin/v1/setup/status')).json();
+  if (!setupStatus.initialized) {
+    const setup = await request.post('/api/admin/v1/setup', { data: {
+      site_name: SITE_NAME, site_url: SITE_URL, owner_name: OWNER_NAME,
+      owner_email: OWNER_EMAIL, password: OWNER_PASSWORD, timezone: SETUP_TIMEZONE,
+    } });
+    expect(setup.ok()).toBe(true);
+  }
+  await page.goto('/login');
+  await page.getByLabel('Email', { exact: true }).fill(OWNER_EMAIL);
+  await page.getByLabel('Password', { exact: true }).fill(OWNER_PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForURL(/\/$/);
+  const before = await (await page.request.get('/api/admin/v1/posts')).json();
+  await page.getByRole('link', { name: 'Posts', exact: true }).click();
+  await page.getByRole('button', { name: 'More post actions' }).click();
+  await page.getByRole('menuitem', { name: 'Import Markdown', exact: true }).click();
+  await page.waitForURL(/\/posts\/import$/);
+  await page.getByLabel('Markdown file', { exact: true }).setInputFiles({
+    name: 'imported-release.md', mimeType: 'text/markdown',
+    buffer: Buffer.from('---\ntitle: Imported release\nslug: imported-release\nexcerpt: From Markdown\ncategories: [News]\ntags: [Imported]\nstatus: published\n---\n# Imported heading\n\nA **bold** paragraph.\n\n- One\n- Two\n'),
+  });
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Imported release');
+  await expect(page.getByRole('button', { name: 'Create draft', exact: true })).toBeEnabled();
+  await expect(page.frameLocator('iframe[title="Markdown preview"]').getByRole('heading', { name: 'Imported heading' })).toBeVisible();
+  const previewCount = await (await page.request.get('/api/admin/v1/posts')).json();
+  expect(previewCount.meta.total_items).toBe(before.meta.total_items);
+  const tagsBefore = await (await page.request.get('/api/admin/v1/tags')).json();
+  expect(tagsBefore.tags.some((tag: { slug: string }) => tag.slug === 'imported')).toBe(false);
+  await page.getByLabel('Slug', { exact: true }).fill('imported-release-reviewed');
+  await expect(page.getByRole('button', { name: 'Create draft', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Refresh preview', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Create draft', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Create draft', exact: true }).click();
+  await page.waitForURL(/\/posts\/(?!import$)[^/]+$/);
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('Imported release');
+  const id = page.url().split('/').pop();
+  const { post } = await (await page.request.get(`/api/admin/v1/posts/${id}`)).json();
+  expect(post.status).toBe('draft');
+  expect(post.slug).toBe('imported-release-reviewed');
+  expect(post.content_html).toContain('bold');
+  expect(JSON.parse(post.content_json).root.children.length).toBeGreaterThan(0);
+  expect(post.categories.some((category: { slug: string }) => category.slug === 'news')).toBe(true);
+  expect(post.tags.some((tag: { slug: string }) => tag.slug === 'imported')).toBe(true);
+  expect((await request.get('/api/v1/posts/imported-release-reviewed')).status()).toBe(404);
+});
+
+test('WordPress export: choose and import a post as an editable draft', async ({ page, request }) => {
+  const status = await (await request.get('/api/admin/v1/setup/status')).json();
+  if (!status.initialized) {
+    const setup = await request.post('/api/admin/v1/setup', { data: {
+      site_name: SITE_NAME, site_url: SITE_URL, owner_name: OWNER_NAME,
+      owner_email: OWNER_EMAIL, password: OWNER_PASSWORD, timezone: SETUP_TIMEZONE,
+    } });
+    expect(setup.ok()).toBe(true);
+  }
+
+  await page.goto('/login');
+  await page.getByLabel('Email', { exact: true }).fill(OWNER_EMAIL);
+  await page.getByLabel('Password', { exact: true }).fill(OWNER_PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForURL(/\/$/);
+  await page.getByRole('link', { name: 'Posts', exact: true }).click();
+  await page.getByRole('button', { name: 'More post actions' }).click();
+  await page.getByRole('menuitem', { name: 'Import Ghost or WordPress', exact: true }).click();
+  await page.getByLabel('Export file').setInputFiles({
+    name: 'blog.wordpress.xml',
+    mimeType: 'application/xml',
+    buffer: Buffer.from(`<rss xmlns:wp="https://wordpress.org/export/1.2/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel><wp:wxr_version>1.2</wp:wxr_version>
+      <item><title>WordPress launch</title><wp:post_name>wordpress-launch</wp:post_name><wp:post_type>post</wp:post_type>
+      <content:encoded><![CDATA[<h2>Launch article</h2><p>Ready to edit.</p>]]></content:encoded>
+      <category domain="post_tag">Release</category></item>
+      <item><title>Leave behind</title><wp:post_type>post</wp:post_type>
+      <content:encoded><![CDATA[<p>Second article.</p>]]></content:encoded></item>
+      </channel></rss>`),
+  });
+  await page.getByRole('button', { name: 'Review export' }).click();
+  await page.getByRole('checkbox', { name: 'WordPress launch' }).check();
+  await page.getByRole('button', { name: 'Preview', exact: true }).first().click();
+  await expect(page.frameLocator('iframe[title="Post content preview"]').getByRole('heading', { name: 'Launch article' })).toBeVisible();
+  await page.getByRole('button', { name: 'Create 1 draft' }).click();
+  await expect(page.getByRole('checkbox', { name: 'Leave behind' })).not.toBeChecked();
+  await page.getByRole('link', { name: 'WordPress launch' }).click();
+  await expect(page.getByLabel('Title', { exact: true })).toHaveValue('WordPress launch');
+  await expect(page.getByText('Ready to edit.', { exact: true })).toBeVisible();
+  const { posts } = await (await page.request.get('/api/admin/v1/posts?search=Leave%20behind')).json();
+  expect(posts).toHaveLength(0);
+  expect((await request.get('/api/v1/posts/wordpress-launch')).status()).toBe(404);
 });

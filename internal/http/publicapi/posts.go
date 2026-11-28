@@ -4,11 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
+	"strings"
 
 	"github.com/pocketpress/pocketpress/internal/content"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
@@ -31,7 +32,7 @@ const postDetailCacheControl = "public, max-age=0, must-revalidate"
 
 // listPosts handles GET /api/v1/posts: a filtered, sorted, paginated page
 // of publicly-visible posts.
-func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request, kind string) {
 	q := r.URL.Query()
 
 	catID, catOK, err := h.resolveCategoryFilter(r.Context(), q.Get("category"))
@@ -49,17 +50,19 @@ func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 	// post; short-circuit to an empty page rather than falling through to
 	// an unfiltered (or wrongly-filtered) query.
 	if !catOK || !tagOK {
-		h.writePostList(w, nil, parsePage(q), parsePerPage(q), 0)
+		h.writePostList(w, r, nil, parsePage(q), parsePerPage(q), 0)
 		return
 	}
 
 	query := content.PublicPostListQuery{
+		Kind:       kind,
 		Page:       parsePage(q),
 		PerPage:    parsePerPage(q),
 		CategoryID: catID,
 		TagID:      tagID,
 		Featured:   parseFeatured(q.Get("featured")),
 		AuthorID:   q.Get("author"),
+		Search:     q.Get("search"),
 	}
 	query.Sort, query.SortDesc = parseSort(q.Get("sort"))
 
@@ -68,23 +71,32 @@ func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, err)
 		return
 	}
-	h.writePostList(w, result.Posts, result.Page, result.PerPage, result.TotalItems)
+	h.writePostList(w, r, result.Posts, result.Page, result.PerPage, result.TotalItems)
 }
 
 // getPost handles GET /api/v1/posts/{slug}: a single publicly-visible post,
 // with ETag / If-None-Match support.
-func (h *Handler) getPost(w http.ResponseWriter, r *http.Request) {
-	p, err := h.content.GetPublicPostBySlug(r.Context(), r.PathValue("slug"))
+func (h *Handler) getPost(w http.ResponseWriter, r *http.Request, kind string) {
+	p, err := h.content.GetPublicContentBySlug(r.Context(), r.PathValue("slug"), kind)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			h.postNotFound(w)
+			if kind == store.PostKindPage {
+				h.writeError(w, http.StatusNotFound, "page_not_found", "The requested page was not found.")
+			} else {
+				h.postNotFound(w)
+			}
 			return
 		}
 		h.serverError(w, err)
 		return
 	}
 
-	etag := postETag(p.Row)
+	data, err := h.expandSingleFormEmbed(r.Context(), toPostDTO(p))
+	if err != nil {
+		h.serverError(w, err)
+		return
+	}
+	etag := postETag(data)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", postDetailCacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -94,11 +106,11 @@ func (h *Handler) getPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{"data": toPostDTO(p)})
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
 // writePostList maps posts to the public list envelope and writes it.
-func (h *Handler) writePostList(w http.ResponseWriter, posts []content.Post, page, perPage, totalItems int) {
+func (h *Handler) writePostList(w http.ResponseWriter, r *http.Request, posts []content.Post, page, perPage, totalItems int) {
 	dtos := make([]postDTO, 0, len(posts))
 	for _, p := range posts {
 		dtos = append(dtos, toPostDTO(p))
@@ -108,16 +120,26 @@ func (h *Handler) writePostList(w http.ResponseWriter, posts []content.Post, pag
 		totalPages = (totalItems + perPage - 1) / perPage
 	}
 	meta := metaDTO{Page: page, PerPage: perPage, TotalItems: totalItems, TotalPages: totalPages}
-	h.writeListData(w, http.StatusOK, listCacheControl, dtos, meta)
+	hasEmbeds, err := h.expandFormEmbeds(r.Context(), dtos)
+	if err != nil {
+		h.serverError(w, err)
+		return
+	}
+	cacheControl := listCacheControl
+	if hasEmbeds {
+		cacheControl = postDetailCacheControl
+	}
+	if strings.TrimSpace(r.URL.Query().Get("search")) != "" {
+		cacheControl = "no-store"
+	}
+	h.writeListData(w, http.StatusOK, cacheControl, dtos, meta)
 }
 
-// postETag builds the post detail endpoint's ETag: a quoted hex SHA-256 of
-// the post's id concatenated with its updated_at timestamp. Any change to
-// the post (which always bumps updated_at) changes the ETag; the id keeps
-// two posts from ever colliding even if their updated_at happened to
-// match.
-func postETag(row store.Post) string {
-	sum := sha256.Sum256([]byte(row.ID + row.UpdatedAt.UTC().Format(time.RFC3339)))
+// postETag hashes the representation so updates within the same second
+// and changes to hydrated metadata both invalidate cached responses.
+func postETag(post postDTO) string {
+	body, _ := json.Marshal(post)
+	sum := sha256.Sum256(body)
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 

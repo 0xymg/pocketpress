@@ -11,6 +11,7 @@ import (
 
 	"github.com/pocketpress/pocketpress/internal/app"
 	"github.com/pocketpress/pocketpress/internal/backup"
+	"github.com/pocketpress/pocketpress/internal/store"
 )
 
 // newBackupCmd builds the `backup` subcommand tree: `backup create`,
@@ -40,6 +41,9 @@ func newBackupCreateCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := app.Load()
+			if err := requireSQLiteBackup(cfg); err != nil {
+				return err
+			}
 
 			result, err := backup.Create(cmd.Context(), backup.CreateOptions{
 				DataDir:       cfg.DataDir,
@@ -101,6 +105,9 @@ func newBackupRestoreCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := app.Load()
+			if err := requireSQLiteBackup(cfg); err != nil {
+				return err
+			}
 
 			result, err := backup.Restore(backup.RestoreOptions{
 				DataDir:     cfg.DataDir,
@@ -127,6 +134,17 @@ func newBackupRestoreCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing database, preserving the current one under pre-restore-<timestamp>/")
 	return cmd
+}
+
+func requireSQLiteBackup(cfg app.Config) error {
+	driver, err := cfg.DatabaseDriver()
+	if err != nil {
+		return err
+	}
+	if driver != store.SQLite {
+		return fmt.Errorf("use %s database backup and restore tools for this installation", driver)
+	}
+	return nil
 }
 
 // formatByteSize renders n bytes as a human-readable size (e.g. "12.3 MiB"),

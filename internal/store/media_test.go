@@ -120,7 +120,7 @@ func TestListMediaOrderingSearchAndPagination(t *testing.T) {
 	newTestMedia(t, st, "media-2", "beta.png", user.ID)
 	newTestMedia(t, st, "media-3", "gamma-report.png", user.ID)
 
-	all, err := store.ListMedia(ctx, st.DB(), "", 10, 0)
+	all, err := store.ListMedia(ctx, st.DB(), store.MediaFilter{}, 10, 0)
 	if err != nil {
 		t.Fatalf("ListMedia() error = %v", err)
 	}
@@ -133,7 +133,7 @@ func TestListMediaOrderingSearchAndPagination(t *testing.T) {
 		t.Fatalf("ListMedia() order = %v, want newest (media-3) first", []string{all[0].ID, all[1].ID, all[2].ID})
 	}
 
-	filtered, err := store.ListMedia(ctx, st.DB(), "REPORT", 10, 0)
+	filtered, err := store.ListMedia(ctx, st.DB(), store.MediaFilter{Search: "REPORT"}, 10, 0)
 	if err != nil {
 		t.Fatalf("ListMedia(search) error = %v", err)
 	}
@@ -141,7 +141,7 @@ func TestListMediaOrderingSearchAndPagination(t *testing.T) {
 		t.Fatalf("ListMedia(search=REPORT) = %+v, want just media-3", filtered)
 	}
 
-	count, err := store.CountMedia(ctx, st.DB(), "REPORT")
+	count, err := store.CountMedia(ctx, st.DB(), store.MediaFilter{Search: "REPORT"})
 	if err != nil {
 		t.Fatalf("CountMedia(search) error = %v", err)
 	}
@@ -149,14 +149,14 @@ func TestListMediaOrderingSearchAndPagination(t *testing.T) {
 		t.Fatalf("CountMedia(search=REPORT) = %d, want 1", count)
 	}
 
-	page1, err := store.ListMedia(ctx, st.DB(), "", 2, 0)
+	page1, err := store.ListMedia(ctx, st.DB(), store.MediaFilter{}, 2, 0)
 	if err != nil {
 		t.Fatalf("ListMedia(limit 2) error = %v", err)
 	}
 	if len(page1) != 2 {
 		t.Fatalf("ListMedia(limit 2, offset 0) length = %d, want 2", len(page1))
 	}
-	page2, err := store.ListMedia(ctx, st.DB(), "", 2, 2)
+	page2, err := store.ListMedia(ctx, st.DB(), store.MediaFilter{}, 2, 2)
 	if err != nil {
 		t.Fatalf("ListMedia(limit 2, offset 2) error = %v", err)
 	}

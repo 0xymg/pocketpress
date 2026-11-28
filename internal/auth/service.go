@@ -66,17 +66,43 @@ func (s *Service) IsInitialized(ctx context.Context) (bool, error) {
 	return store.IsInitialized(ctx, s.db)
 }
 
+// DatabaseSetup connects the installer to an operator-configured database.
+type DatabaseSetup interface {
+	Options() DatabaseOptions
+	Initialize(context.Context, SetupConnection, SetupInput) (store.User, string, error)
+}
+
+type DatabaseOptions struct {
+	DefaultDriver   string   `json:"default_driver"`
+	Drivers         []string `json:"drivers"`
+	NeedsConnection []string `json:"needs_connection,omitempty"`
+}
+
+type SetupConnection struct {
+	Driver  string
+	Address string
+	Token   string
+}
+
+type SetupDatabaseError struct {
+	Field   string
+	Message string
+}
+
+func (e *SetupDatabaseError) Error() string { return e.Message }
+
 // SetupInput carries the first-run setup fields. Validation (required
 // fields, email/URL/timezone formats, password length) happens in the HTTP
 // layer before Setup is called; Setup enforces only the invariant that
 // setup runs at most once.
 type SetupInput struct {
-	SiteName   string
-	SiteURL    string
-	OwnerName  string
-	OwnerEmail string
-	Password   string
-	Timezone   string
+	SiteName      string
+	SiteURL       string
+	OwnerName     string
+	OwnerEmail    string
+	Password      string
+	Timezone      string
+	StorageDriver string
 }
 
 // Setup performs first-run setup: it creates the owner account and the
@@ -99,7 +125,21 @@ func (s *Service) Setup(ctx context.Context, in SetupInput) (store.User, string,
 		return store.User{}, "", err
 	}
 
-	owner, err := store.CreateUser(ctx, s.db, store.NewUser{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	defer tx.Rollback()
+
+	initialized, err = store.IsInitialized(ctx, tx)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	if initialized {
+		return store.User{}, "", ErrAlreadyInitialized
+	}
+
+	owner, err := store.CreateUser(ctx, tx, store.NewUser{
 		Email:        in.OwnerEmail,
 		PasswordHash: hash,
 		Name:         in.OwnerName,
@@ -109,21 +149,25 @@ func (s *Service) Setup(ctx context.Context, in SetupInput) (store.User, string,
 		return store.User{}, "", err
 	}
 
-	if _, err := store.CreateSettings(ctx, s.db, store.Settings{
-		SiteName:         in.SiteName,
-		SiteURL:          in.SiteURL,
-		AdminTitle:       "PocketPress",
-		Locale:           "en",
-		Timezone:         in.Timezone,
-		CORSOrigins:      []string{},
-		PublicAPIEnabled: true,
-		WebhookUserAgent: "PocketPress",
+	if _, err := store.CreateSettings(ctx, tx, store.Settings{
+		SiteName:           in.SiteName,
+		SiteURL:            in.SiteURL,
+		AdminTitle:         "PocketPress",
+		Locale:             "en",
+		Timezone:           in.Timezone,
+		CORSOrigins:        []string{},
+		PublicAPIEnabled:   true,
+		WebhookUserAgent:   "PocketPress",
+		SetupStorageDriver: in.StorageDriver,
 	}); err != nil {
 		return store.User{}, "", err
 	}
 
-	token, err := s.createSession(ctx, owner.ID)
+	token, err := createSession(ctx, tx, owner.ID)
 	if err != nil {
+		return store.User{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return store.User{}, "", err
 	}
 
@@ -165,16 +209,35 @@ func (s *Service) Login(ctx context.Context, email, password string) (store.User
 		return store.User{}, "", ErrInvalidCredentials
 	}
 
-	now := time.Now().UTC()
-	if err := store.UpdateUserLastLogin(ctx, s.db, user.ID, now); err != nil {
+	// A credential change can complete while the password is being verified.
+	// Recheck the verified credentials and issue the session atomically.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return store.User{}, "", err
 	}
-	if _, err := store.DeleteExpiredSessions(ctx, s.db, now); err != nil {
+	defer tx.Rollback()
+	current, err := store.GetUserByID(ctx, tx, user.ID)
+	if err != nil {
+		return store.User{}, "", err
+	}
+	if !current.Active || current.PasswordHash != user.PasswordHash || current.Email != user.Email {
+		return store.User{}, "", ErrInvalidCredentials
+	}
+	user = current
+	now := time.Now().UTC()
+	if err := store.UpdateUserLastLogin(ctx, tx, user.ID, now); err != nil {
+		return store.User{}, "", err
+	}
+	if _, err := store.DeleteExpiredSessions(ctx, tx, now); err != nil {
 		return store.User{}, "", err
 	}
 
-	token, err := s.createSession(ctx, user.ID)
+	token, err := createSession(ctx, tx, user.ID)
 	if err != nil {
+		return store.User{}, "", err
+	}
+
+	if err := tx.Commit(); err != nil {
 		return store.User{}, "", err
 	}
 
@@ -229,24 +292,31 @@ type NewUserInput struct {
 // CreateUser creates a new active user. It returns ErrEmailTaken if the
 // email already belongs to another user.
 func (s *Service) CreateUser(ctx context.Context, in NewUserInput) (store.User, error) {
-	if _, err := store.GetUserByEmail(ctx, s.db, in.Email); err == nil {
+	hash, err := HashPassword(in.Password)
+	if err != nil {
+		return store.User{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.User{}, err
+	}
+	defer tx.Rollback()
+	if _, err := store.GetUserByEmail(ctx, tx, in.Email); err == nil {
 		return store.User{}, ErrEmailTaken
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.User{}, err
 	}
 
-	hash, err := HashPassword(in.Password)
-	if err != nil {
-		return store.User{}, err
-	}
-
-	user, err := store.CreateUser(ctx, s.db, store.NewUser{
+	user, err := store.CreateUser(ctx, tx, store.NewUser{
 		Email:        in.Email,
 		PasswordHash: hash,
 		Name:         in.Name,
 		Role:         in.Role,
 	})
 	if err != nil {
+		return store.User{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return store.User{}, err
 	}
 
@@ -342,12 +412,12 @@ func (s *Service) activeOwnerCount(ctx context.Context) (int, error) {
 
 // createSession generates a token, stores its hash with a 30-day expiry,
 // and returns the raw token for the caller to put in the session cookie.
-func (s *Service) createSession(ctx context.Context, userID string) (string, error) {
+func createSession(ctx context.Context, db store.DBTX, userID string) (string, error) {
 	token, err := newSessionToken()
 	if err != nil {
 		return "", err
 	}
-	if _, err := store.CreateSession(ctx, s.db, store.NewSession{
+	if _, err := store.CreateSession(ctx, db, store.NewSession{
 		UserID:    userID,
 		TokenHash: hashToken(token),
 		ExpiresAt: time.Now().UTC().Add(SessionTTL),

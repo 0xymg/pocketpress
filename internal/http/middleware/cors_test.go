@@ -60,10 +60,13 @@ func TestCORSDisallowedOriginGetsNoHeadersButStillServed(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (disallowed origin still served same-origin-style)", rec.Code)
 	}
-	for _, h := range []string{"Access-Control-Allow-Origin", "Vary", "Access-Control-Allow-Methods"} {
+	for _, h := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Methods"} {
 		if got := rec.Header().Get(h); got != "" {
 			t.Fatalf("%s = %q, want unset for a disallowed origin", h, got)
 		}
+	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("Vary = %q, want Origin to separate cached responses", got)
 	}
 }
 
@@ -79,6 +82,9 @@ func TestCORSNoOriginHeaderGetsNoCORSHeaders(t *testing.T) {
 
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want unset with no Origin header", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("Vary = %q, want Origin even without an Origin request header", got)
 	}
 }
 

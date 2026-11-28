@@ -42,7 +42,7 @@ func newUserCmd() *cobra.Command {
 func openMigratedStore(cmd *cobra.Command) (*store.Store, error) {
 	cfg := app.Load()
 
-	st, err := store.Open(cfg.DataDir)
+	st, err := cfg.OpenStore(cmd.Context())
 	if err != nil {
 		return nil, err
 	}

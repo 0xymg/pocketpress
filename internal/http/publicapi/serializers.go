@@ -47,25 +47,27 @@ type seoDTO struct {
 	Description  *string `json:"description"`
 	CanonicalURL *string `json:"canonical_url"`
 	OGImageURL   *string `json:"og_image_url"`
+	NoIndex      bool    `json:"noindex,omitempty"`
 }
 
 // postDTO is the frozen public POST shape (development plan section 6).
 // It deliberately never carries status, content_json, content_text,
 // scheduled_for or any other admin-only/internal field.
 type postDTO struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	Slug        string         `json:"slug"`
-	Excerpt     string         `json:"excerpt"`
-	ContentHTML string         `json:"content_html"`
-	CoverImage  *coverImageDTO `json:"cover_image"`
-	Author      authorDTO      `json:"author"`
-	Categories  []termDTO      `json:"categories"`
-	Tags        []termDTO      `json:"tags"`
-	Featured    bool           `json:"featured"`
-	SEO         seoDTO         `json:"seo"`
-	PublishedAt *time.Time     `json:"published_at"`
-	UpdatedAt   time.Time      `json:"updated_at"`
+	ID           string         `json:"id"`
+	Title        string         `json:"title"`
+	Slug         string         `json:"slug"`
+	Excerpt      string         `json:"excerpt"`
+	ContentHTML  string         `json:"content_html"`
+	CoverImage   *coverImageDTO `json:"cover_image"`
+	Author       authorDTO      `json:"author"`
+	Categories   []termDTO      `json:"categories"`
+	Tags         []termDTO      `json:"tags"`
+	Featured     bool           `json:"featured"`
+	SEO          seoDTO         `json:"seo"`
+	PublishedAt  *time.Time     `json:"published_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
+	CustomFields map[string]any `json:"custom_fields,omitempty"`
 }
 
 // toPostDTO builds the public post shape from a hydrated content.Post. For a
@@ -74,25 +76,60 @@ type postDTO struct {
 // nil and serializes as JSON null. Both the published detail endpoint and the
 // preview endpoint share this serializer, so it tolerates a nil published_at.
 func toPostDTO(p content.Post) postDTO {
+	ogImage := p.OGImage
+	if p.Row.Kind == store.PostKindPost && ogImage == nil {
+		ogImage = p.CoverImage
+	}
 	return postDTO{
-		ID:          p.Row.ID,
-		Title:       p.Row.Title,
-		Slug:        p.Row.Slug,
-		Excerpt:     p.Row.Excerpt,
-		ContentHTML: p.Row.ContentHTML,
-		CoverImage:  toCoverImageDTO(p.CoverImage),
-		Author:      authorDTO{ID: p.Author.ID, Name: p.Author.Name},
-		Categories:  toTermDTOs(p.Categories),
-		Tags:        toTagTermDTOs(p.Tags),
-		Featured:    p.Row.Featured,
+		CustomFields: toCustomFieldsDTO(p.PublicCustomFields),
+		ID:           p.Row.ID,
+		Title:        p.Row.Title,
+		Slug:         p.Row.Slug,
+		Excerpt:      p.Row.Excerpt,
+		ContentHTML:  p.Row.ContentHTML,
+		CoverImage:   toCoverImageDTO(p.CoverImage),
+		Author:       authorDTO{ID: p.Author.ID, Name: p.Author.Name},
+		Categories:   toTermDTOs(p.Categories),
+		Tags:         toTagTermDTOs(p.Tags),
+		Featured:     p.Row.Featured,
 		SEO: seoDTO{
 			Title:        stringOrNil(p.Row.SEOTitle),
 			Description:  stringOrNil(p.Row.SEODescription),
 			CanonicalURL: stringOrNil(p.Row.CanonicalURL),
-			OGImageURL:   mediaURLOrNil(p.OGImage),
+			OGImageURL:   mediaURLOrNil(ogImage),
+			NoIndex:      p.Row.NoIndex,
 		},
 		PublishedAt: p.Row.PublishedAt,
 		UpdatedAt:   p.Row.UpdatedAt,
+	}
+}
+
+func toCustomFieldsDTO(fields map[string]any) map[string]any {
+	result := make(map[string]any, len(fields))
+	for key, field := range fields {
+		result[key] = toCustomFieldDTO(field)
+	}
+	return result
+}
+
+func toCustomFieldDTO(value any) any {
+	switch value := value.(type) {
+	case *store.Media:
+		return toCoverImageDTO(value)
+	case map[string]any:
+		result := make(map[string]any, len(value))
+		for key, field := range value {
+			result[key] = toCustomFieldDTO(field)
+		}
+		return result
+	case []any:
+		result := make([]any, len(value))
+		for i, item := range value {
+			result[i] = toCustomFieldDTO(item)
+		}
+		return result
+	default:
+		return value
 	}
 }
 

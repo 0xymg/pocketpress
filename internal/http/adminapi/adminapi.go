@@ -19,8 +19,11 @@ import (
 	"time"
 
 	"github.com/pocketpress/pocketpress/internal/auth"
+	"github.com/pocketpress/pocketpress/internal/captcha"
 	"github.com/pocketpress/pocketpress/internal/content"
+	"github.com/pocketpress/pocketpress/internal/forms"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
+	"github.com/pocketpress/pocketpress/internal/invitemail"
 	"github.com/pocketpress/pocketpress/internal/media"
 	"github.com/pocketpress/pocketpress/internal/preview"
 	"github.com/pocketpress/pocketpress/internal/store"
@@ -45,25 +48,35 @@ const minPasswordLen = 10
 // content and media services and whether cookies should carry the Secure
 // attribute (true in production, where PocketPress is served over HTTPS).
 type Handler struct {
-	svc           *auth.Service
-	content       *content.Service
-	media         *media.Service
-	webhook       *webhook.Service
-	db            *sql.DB
-	preview       *preview.Tokenizer
-	logger        *slog.Logger
-	secureCookies bool
+	captcha          *captcha.Verifier
+	forms            *forms.Service
+	svc              *auth.Service
+	setupDatabase    auth.DatabaseSetup
+	content          *content.Service
+	media            *media.Service
+	webhook          *webhook.Service
+	db               *sql.DB
+	preview          *preview.Tokenizer
+	logger           *slog.Logger
+	secureCookies    bool
+	accountAttempts  *middleware.RateLimiter
+	publicURL        string
+	invitationMailer invitemail.Mailer
 }
 
 // New builds an admin API Handler. db backs the settings and preview-token
 // endpoints (which read the singleton settings row directly); previewTokens
 // mints the short-lived tokens the preview-token endpoint returns; webhookSvc
 // backs the owner-only webhook management endpoints.
-func New(svc *auth.Service, contentSvc *content.Service, mediaSvc *media.Service, webhookSvc *webhook.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger, secureCookies bool) *Handler {
+func New(svc *auth.Service, contentSvc *content.Service, formSvc *forms.Service, mediaSvc *media.Service, webhookSvc *webhook.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger, secureCookies bool) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Handler{svc: svc, content: contentSvc, media: mediaSvc, webhook: webhookSvc, db: db, preview: previewTokens, logger: logger, secureCookies: secureCookies}
+	return &Handler{forms: formSvc, accountAttempts: middleware.NewAuthAttemptLimiter(), svc: svc, content: contentSvc, media: mediaSvc, webhook: webhookSvc, db: db, preview: previewTokens, logger: logger, secureCookies: secureCookies}
+}
+
+func (h *Handler) SetSetupDatabase(setup auth.DatabaseSetup) {
+	h.setupDatabase = setup
 }
 
 // Register wires every admin API route onto mux. Public routes
@@ -78,10 +91,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	requireUser := middleware.RequireUser(h.svc)
 	mux.Handle("GET /api/admin/v1/auth/me", requireUser(http.HandlerFunc(h.me)))
+	mux.Handle("PATCH /api/admin/v1/auth/me", requireUser(http.HandlerFunc(h.updateMe)))
 
 	owner := func(next http.HandlerFunc) http.Handler {
 		return requireUser(middleware.RequireOwner()(next))
 	}
+	h.registerInvitations(mux, owner)
 	mux.Handle("GET /api/admin/v1/users", owner(h.listUsers))
 	mux.Handle("POST /api/admin/v1/users", owner(h.createUser))
 	mux.Handle("PATCH /api/admin/v1/users/{id}", owner(h.updateUser))
@@ -91,7 +106,18 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	user := func(next http.HandlerFunc) http.Handler {
 		return requireUser(next)
 	}
+	h.registerAgent(mux)
+	h.registerForms(mux, user)
+	h.registerWorkingDrafts(mux, user)
+	h.registerReview(mux, user)
+	mux.Handle("GET /api/admin/v1/agent-keys", owner(h.listAgentKeys))
+	mux.Handle("POST /api/admin/v1/agent-keys", owner(h.createAgentKey))
+	mux.Handle("DELETE /api/admin/v1/agent-keys/{id}", owner(h.revokeAgentKey))
+	mux.Handle("GET /api/admin/v1/posts/{id}/agent-activity", user(h.agentActivity))
 	mux.Handle("GET /api/admin/v1/authors", user(h.listAuthors))
+	mux.Handle("GET /api/admin/v1/custom-field-groups", user(h.listCustomFieldGroups))
+	mux.Handle("POST /api/admin/v1/custom-field-groups", owner(h.saveCustomFieldGroup))
+	mux.Handle("PUT /api/admin/v1/custom-field-groups/{id}", owner(h.saveCustomFieldGroup))
 
 	mux.Handle("GET /api/admin/v1/categories", user(h.listCategories))
 	mux.Handle("POST /api/admin/v1/categories", user(h.createCategory))
@@ -105,7 +131,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	mux.Handle("GET /api/admin/v1/posts", user(h.listPosts))
 	mux.Handle("POST /api/admin/v1/posts", user(h.createPost))
+	mux.Handle("POST /api/admin/v1/posts/import/markdown/preview", user(h.previewMarkdownImport))
+	mux.Handle("POST /api/admin/v1/posts/import/markdown", user(h.importMarkdown))
+	mux.Handle("POST "+ExportPreviewPath, user(h.previewExportImport))
+	mux.Handle("POST "+ExportImportPath, user(h.importExportDrafts))
 	mux.Handle("GET /api/admin/v1/posts/{id}", user(h.getPost))
+	mux.Handle("GET /api/admin/v1/posts/{id}/revisions", user(h.listPostRevisions))
+	mux.Handle("GET /api/admin/v1/posts/{id}/revisions/{revisionId}", user(h.getPostRevision))
 	mux.Handle("PATCH /api/admin/v1/posts/{id}", user(h.updatePost))
 	mux.Handle("DELETE /api/admin/v1/posts/{id}", user(h.deletePost))
 	mux.Handle("POST /api/admin/v1/posts/{id}/duplicate", user(h.duplicatePost))
@@ -121,6 +153,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// Settings: owner-only (editors cannot manage system settings).
 	mux.Handle("GET /api/admin/v1/settings", owner(h.getSettings))
 	mux.Handle("PATCH /api/admin/v1/settings", owner(h.updateSettings))
+	mux.Handle("PUT /api/admin/v1/settings/branding", owner(h.setAdminLogo))
 
 	// Webhooks: owner-only (editors cannot manage webhooks, per the plan's
 	// permission model). Delivery history and manual retry live here too.
@@ -135,6 +168,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Media (Phase 4): upload/list/patch/delete require an authenticated
 	// user, same as the rest of the content endpoints.
+	h.registerMediaFolders(mux, user)
 	mux.Handle("GET /api/admin/v1/media", user(h.listMedia))
 	mux.Handle("POST /api/admin/v1/media", user(h.uploadMedia))
 	mux.Handle("PATCH /api/admin/v1/media/{id}", user(h.updateMediaAlt))

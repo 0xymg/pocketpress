@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pocketpress/pocketpress/internal/auth"
 )
 
 // safeBuffer is a concurrency-safe io.Writer for capturing slog output while
@@ -69,7 +71,7 @@ func TestServeStartsAndShutsDownGracefully(t *testing.T) {
 	logBuf := &safeBuffer{}
 	logger := slog.New(slog.NewTextHandler(logBuf, nil))
 
-	build := func(*sql.DB) Components {
+	build := func(*sql.DB, auth.DatabaseSetup) Components {
 		return Components{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})}
@@ -150,7 +152,7 @@ func TestServeReturnsErrorOnListenFailure(t *testing.T) {
 		DataDir:  filepath.Join(t.TempDir(), "pp_data"),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	build := func(*sql.DB) Components {
+	build := func(*sql.DB, auth.DatabaseSetup) Components {
 		return Components{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
 	}
 

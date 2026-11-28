@@ -58,7 +58,7 @@ func (h *Handler) categoryPosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !tagOK {
-		h.writePostList(w, nil, parsePage(q), parsePerPage(q), 0)
+		h.writePostList(w, r, nil, parsePage(q), parsePerPage(q), 0)
 		return
 	}
 
@@ -69,6 +69,7 @@ func (h *Handler) categoryPosts(w http.ResponseWriter, r *http.Request) {
 		TagID:      tagID,
 		Featured:   parseFeatured(q.Get("featured")),
 		AuthorID:   q.Get("author"),
+		Search:     q.Get("search"),
 	}
 	query.Sort, query.SortDesc = parseSort(q.Get("sort"))
 
@@ -77,5 +78,5 @@ func (h *Handler) categoryPosts(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, err)
 		return
 	}
-	h.writePostList(w, result.Posts, result.Page, result.PerPage, result.TotalItems)
+	h.writePostList(w, r, result.Posts, result.Page, result.PerPage, result.TotalItems)
 }

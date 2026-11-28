@@ -6,19 +6,16 @@ import "github.com/pocketpress/pocketpress/internal/store"
 // admin API serializes alongside it. The service assembles it; the HTTP
 // layer maps it to the frozen POST_SUMMARY / POST_FULL JSON shapes.
 //
-// CoverImage/OGImage are the hydrated media rows referenced by
-// Row.CoverImage/Row.OGImage (a media id), or nil when unset. hydrate also
-// leaves them nil (rather than failing the whole load) if a referenced
-// media row no longer exists — it shouldn't happen, since the media
-// service's delete guard refuses to remove media still referenced by a
-// post, but a nil embedded object is a safer failure mode here than a 500.
+// CoverImage and OGImage resolve the stored media IDs, with nil for unset
+// or missing media.
 type Post struct {
-	Row        store.Post
-	Author     store.User
-	Categories []store.Category
-	Tags       []store.Tag
-	CoverImage *store.Media
-	OGImage    *store.Media
+	Row                store.Post
+	Author             store.User
+	Categories         []store.Category
+	Tags               []store.Tag
+	CoverImage         *store.Media
+	OGImage            *store.Media
+	PublicCustomFields map[string]any
 }
 
 // CategoryInput is the create body for a category. Slug is a pointer so the
@@ -60,6 +57,8 @@ type TagPatch struct {
 // HTML export; it is sanitized server-side and the plain-text body is derived
 // from the sanitized HTML.
 type PostCreateInput struct {
+	CustomFields   CustomFields
+	Kind           string
 	Title          string
 	Slug           *string
 	Excerpt        string
@@ -73,6 +72,7 @@ type PostCreateInput struct {
 	Featured       bool
 	SEOTitle       string
 	SEODescription string
+	NoIndex        bool
 	CanonicalURL   string
 	OGImage        string // media id; "" = no OG image
 	CurrentUserID  string
@@ -87,12 +87,11 @@ type PostCreateInput struct {
 // re-derives the stored plain-text body from the (re-)sanitized HTML; omitting
 // both leaves the stored content untouched.
 //
-// CoverImage/OGImage follow the same *string pattern already used by Slug
-// and Description elsewhere in this file: nil leaves the field unchanged; a
-// non-nil pointer to a media id sets it (after validating the id exists);
-// a non-nil pointer to "" clears it. There is no separate "clear" flag —
-// sending an empty string is the documented way to clear either field.
+// CoverImage and OGImage independently take a media ID or an empty string to clear it.
 type PostUpdateInput struct {
+	ExpectedStatus *string
+	CustomFields   CustomFields
+	DraftOnly      bool
 	Title          *string
 	Slug           *string
 	Excerpt        *string
@@ -106,6 +105,7 @@ type PostUpdateInput struct {
 	Featured       *bool
 	SEOTitle       *string
 	SEODescription *string
+	NoIndex        *bool
 	CanonicalURL   *string
 	OGImage        *string
 	CurrentUserID  string

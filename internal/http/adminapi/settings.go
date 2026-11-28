@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/pocketpress/pocketpress/internal/discovery"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
@@ -24,6 +25,8 @@ type settingsDTO struct {
 	CORSOrigins        []string `json:"cors_origins"`
 	PublicAPIEnabled   bool     `json:"public_api_enabled"`
 	PreviewURLTemplate *string  `json:"preview_url_template"`
+	PostURLTemplate    *string  `json:"post_url_template"`
+	PageURLTemplate    *string  `json:"page_url_template"`
 	WebhookUserAgent   string   `json:"webhook_user_agent"`
 }
 
@@ -42,6 +45,8 @@ func toSettingsDTO(s store.Settings) settingsDTO {
 		CORSOrigins:        origins,
 		PublicAPIEnabled:   s.PublicAPIEnabled,
 		PreviewURLTemplate: stringPtrOrNil(s.PreviewURLTemplate),
+		PostURLTemplate:    stringPtrOrNil(s.PostURLTemplate),
+		PageURLTemplate:    stringPtrOrNil(s.PageURLTemplate),
 		WebhookUserAgent:   s.WebhookUserAgent,
 	}
 }
@@ -160,6 +165,23 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 
 	if v, ok := raw["preview_url_template"]; ok {
 		applyPreviewURLTemplate(v, &s, fields)
+	}
+	for field, target := range map[string]*string{"post_url_template": &s.PostURLTemplate, "page_url_template": &s.PageURLTemplate} {
+		if v, ok := raw[field]; ok {
+			var template *string
+			if err := json.Unmarshal(v, &template); err != nil {
+				fields[field] = "URL template must be a string or null."
+			} else if template == nil || strings.TrimSpace(*template) == "" {
+				*target = ""
+			} else if err := discovery.ValidatePostURLTemplate(strings.TrimSpace(*template)); err != nil {
+				fields[field] = strings.Replace(err.Error(), "Post URL template", "URL template", 1)
+			} else {
+				*target = strings.TrimSpace(*template)
+			}
+		}
+	}
+	if s.PostURLTemplate != "" && s.PageURLTemplate != "" && !discovery.SameOrigin(s.PostURLTemplate, s.PageURLTemplate) {
+		fields["page_url_template"] = "Posts and pages in the same sitemap must share an origin."
 	}
 
 	if v, ok := raw["webhook_user_agent"]; ok {

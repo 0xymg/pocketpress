@@ -78,6 +78,7 @@ func TestUpdateSettings(t *testing.T) {
 	}
 
 	in.SiteName = "Renamed Blog"
+	in.PostURLTemplate = "https://example.com/articles/{slug}"
 	if err := store.UpdateSettings(ctx, st.DB(), in); err != nil {
 		t.Fatalf("UpdateSettings() error = %v", err)
 	}
@@ -88,6 +89,34 @@ func TestUpdateSettings(t *testing.T) {
 	}
 	if got.SiteName != "Renamed Blog" {
 		t.Fatalf("GetSettings().SiteName = %q, want %q", got.SiteName, "Renamed Blog")
+	}
+	if got.PostURLTemplate != in.PostURLTemplate {
+		t.Fatalf("post URL template=%q, want %q", got.PostURLTemplate, in.PostURLTemplate)
+	}
+	in.PostURLTemplate = ""
+	if err := store.UpdateSettings(ctx, st.DB(), in); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetSettings(ctx, st.DB())
+	if err != nil || got.PostURLTemplate != "" {
+		t.Fatalf("clearing template: settings=%+v error=%v", got, err)
+	}
+}
+
+func TestDiscoveryMigrationPreservesExistingSettings(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	rollbackThrough(t, st, "0003_discovery")
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO settings (id, site_name, site_url, timezone)
+		VALUES (1, 'Existing blog', 'https://example.com', 'UTC')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Up(ctx, st.DB()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSettings(ctx, st.DB())
+	if err != nil || got.SiteName != "Existing blog" || got.PostURLTemplate != "" {
+		t.Fatalf("migration did not preserve existing installation: settings=%+v error=%v", got, err)
 	}
 }
 

@@ -24,29 +24,36 @@
 		invalid?: boolean;
 		/** Accessible name for the content region. */
 		ariaLabel?: string;
+		compactField?: boolean;
 	}
 </script>
 
 <script lang="ts">
 	/**
-	 * Rich-text editor matching Payload's Lexical UX: no fixed toolbar. Instead a
-	 * floating inline toolbar appears over a text selection (format + link), a
-	 * "+" button in the left gutter opens a block menu on the active line, and
-	 * typing "/" opens the same block menu as a slash command. All popover
-	 * buttons preventDefault on mousedown so the editor keeps focus and the live
-	 * selection — the earlier fixed toolbar both stole that focus and, being
-	 * sticky, overlapped and hid the first line of text.
+	 * The optional formatting toolbar sits above the writing surface. With
+	 * it closed, text selections show the floating formatting controls.
+	 * The gutter button and slash commands share the block menu.
 	 */
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import {
 		createEditor,
 		$getRoot as getRoot,
 		$getSelection as getSelection,
+		$getNearestNodeFromDOMNode as getNearestNodeFromDOMNode,
+		$createNodeSelection as createNodeSelection,
+		$isParagraphNode as isParagraphNode,
+		$addUpdateTag as addUpdateTag,
 		$isRangeSelection as isRangeSelection,
+		$setSelection as setSelection,
 		$createParagraphNode as createParagraphNode,
 		$insertNodes as insertNodes,
 		$getNodeByKey as getNodeByKey,
 		FORMAT_TEXT_COMMAND,
+		UNDO_COMMAND,
+		REDO_COMMAND,
+		CAN_UNDO_COMMAND,
+		CAN_REDO_COMMAND,
+		CLEAR_HISTORY_COMMAND,
 		PASTE_COMMAND,
 		KEY_ARROW_DOWN_COMMAND,
 		KEY_ARROW_UP_COMMAND,
@@ -54,14 +61,15 @@
 		KEY_ESCAPE_COMMAND,
 		COMMAND_PRIORITY_LOW,
 		COMMAND_PRIORITY_HIGH,
+		HISTORY_PUSH_TAG,
+		SKIP_DOM_SELECTION_TAG,
 		type LexicalEditor,
 		type LexicalNode,
+		type RangeSelection,
 		type TextFormatType
 	} from 'lexical';
 	import {
 		registerRichText,
-		HeadingNode,
-		QuoteNode,
 		$createHeadingNode as createHeadingNode,
 		$createQuoteNode as createQuoteNode,
 		$isHeadingNode as isHeadingNode,
@@ -71,21 +79,17 @@
 	import {
 		registerList,
 		ListNode,
-		ListItemNode,
 		INSERT_UNORDERED_LIST_COMMAND,
 		INSERT_ORDERED_LIST_COMMAND,
 		REMOVE_LIST_COMMAND,
 		$isListNode as isListNode
 	} from '@lexical/list';
 	import {
-		LinkNode,
 		TOGGLE_LINK_COMMAND,
 		$toggleLink as toggleLinkNodes,
 		$isLinkNode as isLinkNode
 	} from '@lexical/link';
 	import {
-		CodeNode,
-		CodeHighlightNode,
 		$createCodeNode as createCodeNode,
 		$isCodeNode as isCodeNode
 	} from '@lexical/code';
@@ -108,9 +112,15 @@
 		TEXT_FORMAT_TRANSFORMERS
 	} from '@lexical/markdown';
 	import { cn } from '$lib/utils.js';
-	import { ImageNode, $createImageNode as createImageNode } from './lexical/image-node';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import Icon from '$lib/components/ui/icon/Icon.svelte';
+	import Select from '$lib/components/ui/select/select.svelte';
+	import ImageCropDialog from './ImageCropDialog.svelte';
+	import InsertFormPicker from './InsertFormPicker.svelte';
+	import { FormNode, type EmbeddedForm } from './lexical/form-node';
+	import { POST_NODES } from './lexical/post-nodes';
+	import { $createImageNode as createImageNode, $isImageNode as isImageNode, type ImageAlignment } from './lexical/image-node';
 	import {
-		HorizontalRuleNode,
 		$createHorizontalRuleNode as createHorizontalRuleNode
 	} from './lexical/hr-node';
 	import {
@@ -140,19 +150,39 @@
 		onChange,
 		onInsertImage,
 		invalid = false,
-		ariaLabel = 'Content'
+		ariaLabel = 'Content',
+		compactField = false
 	}: LexicalEditorProps = $props();
 
 	let rootEl: HTMLDivElement;
 	let containerEl: HTMLDivElement;
 	let floatingEl = $state<HTMLDivElement | null>(null);
 	let editor: LexicalEditor;
+	let mounted = $state(false);
+	const LOAD_FIELD = 'load-custom-field';
 	let unregister: () => void = () => {};
 	let changeTimer: ReturnType<typeof setTimeout> | undefined;
 	let uiRaf = 0;
 
+	const toolbarPreference = 'pp:post-editor:toolbar';
+	const toolbarId = $props.id();
+	let toolbarOpen = $state(false);
+	let canUndo = $state(false);
+	let canRedo = $state(false);
+	let lastSelection: RangeSelection | null = null;
+
 	// --- Inline format + block state (read from the live selection) ----------
-	type BlockType = 'paragraph' | 'h1' | 'h2' | 'h3' | 'quote' | 'code' | 'bullet' | 'number';
+	type BlockType = Exclude<BlockAction, 'image' | 'hr' | 'form'>;
+	const blockTypes: { value: BlockType; label: string }[] = [
+		{ value: 'paragraph', label: 'Paragraph' },
+		{ value: 'h1', label: 'Heading 1' },
+		{ value: 'h2', label: 'Heading 2' },
+		{ value: 'h3', label: 'Heading 3' },
+		{ value: 'bullet', label: 'Unordered list' },
+		{ value: 'number', label: 'Ordered list' },
+		{ value: 'quote', label: 'Blockquote' },
+		{ value: 'code', label: 'Code block' }
+	];
 	let blockType = $state<BlockType>('paragraph');
 	let isBold = $state(false);
 	let isItalic = $state(false);
@@ -164,12 +194,26 @@
 	let isLink = $state(false);
 	let contentEmpty = $state(true);
 	let editorFocused = $state(false);
+	let selectedImage = $state<{ key: string; alt: string; width?: number; alignment: ImageAlignment } | null>(null);
+	let imageWidthInput = $state<HTMLInputElement>();
+	let imageToolbarTop = $state(0);
+	let cancelImageResize: (() => void) | null = null;
+	let cropTarget = $state<{ key: string; src: string; alt: string } | null>(null);
+	const minImageWidth = 24;
+	const maxImageWidth = 4096;
+	const imageAlignments = [
+		{ value: 'left', label: 'Align left', icon: 'alignLeft' },
+		{ value: 'center', label: 'Align center', icon: 'alignCenter' },
+		{ value: 'right', label: 'Align right', icon: 'alignRight' }
+	] as const;
 
 	// Non-reactive selection facts captured in the read, consumed by syncUi().
 	let hasTextSelection = false;
 	let activeBlockKey: string | null = null;
 	let slashParaKey: string | null = null;
 	let slashQuery = '';
+	let formPickerOpen = $state(false);
+	let formInsertion: { selection: RangeSelection | null; slashKey: string | null } | null = null;
 	let linkNodeKey: string | null = null;
 	let linkNodeUrl = '';
 
@@ -231,26 +275,50 @@
 		return [json, html];
 	}
 
+	export function flushChanges(): void {
+		if (changeTimer === undefined) return;
+		clearTimeout(changeTimer);
+		changeTimer = undefined;
+		onChange?.(...serialize());
+	}
+
 	function scheduleChange() {
 		clearTimeout(changeTimer);
-		changeTimer = setTimeout(() => {
-			const [json, html] = serialize();
-			onChange?.(json, html);
-		}, 300);
+		if (compactField) {
+			changeTimer = undefined;
+			onChange?.(...serialize());
+		} else {
+			changeTimer = setTimeout(flushChanges, 300);
+		}
 	}
 
 	function refreshToolbar() {
 		const selection = getSelection();
 		const root = getRoot();
-		contentEmpty = isEditorEmpty(root.getTextContent(), root.getChildrenSize());
+		const first = root.getFirstChild();
+		contentEmpty = isEditorEmpty(root.getTextContent(), root.getChildrenSize()) &&
+			(!first || (isParagraphNode(first) && first.getChildrenSize() === 0));
 
 		hasTextSelection = false;
 		activeBlockKey = null;
 		slashParaKey = null;
 		slashQuery = '';
+		linkNodeKey = null;
+
+		if (selectedImage) {
+			const key = selectedImage.key;
+			const node = getNodeByKey(key);
+			if (isImageNode(node)) {
+				selectedImage = { key, alt: node.getAltText(), ...node.getLayout() };
+				activeBlockKey = key;
+				return;
+			}
+			clearImageSelection();
+		}
 
 		if (!isRangeSelection(selection)) return;
 
+		lastSelection = selection.clone();
 		isBold = selection.hasFormat('bold');
 		isItalic = selection.hasFormat('italic');
 		isUnderline = selection.hasFormat('underline');
@@ -317,10 +385,20 @@
 	function syncUi() {
 		if (!containerEl || !editor) return;
 		const container = containerEl.getBoundingClientRect();
+		if (selectedImage) {
+			const image = editor.getElementByKey(selectedImage.key)?.getBoundingClientRect();
+			if (image) {
+				const metrics = getComputedStyle(document.documentElement);
+				const header = parseFloat(metrics.fontSize) *
+					(parseFloat(metrics.getPropertyValue('--app-header-height')) || 0);
+				const top = Math.max(image.top + 6, header + 6);
+				imageToolbarTop = Math.max(4, Math.min(top, Math.max(image.top + 6, image.bottom - 36)) - container.top);
+			}
+		}
 
 		// Floating selection toolbar.
 		let floatingVisible = false;
-		if (hasTextSelection) {
+		if (!toolbarOpen && hasTextSelection) {
 			const domSel = window.getSelection();
 			if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed) {
 				const rect = domSel.getRangeAt(0).getBoundingClientRect();
@@ -356,7 +434,7 @@
 		}
 
 		// Slash menu.
-		if (slashParaKey) {
+		if (slashParaKey && !formPickerOpen) {
 			const el = editor.getElementByKey(slashParaKey);
 			if (el) {
 				const br = el.getBoundingClientRect();
@@ -377,14 +455,15 @@
 		}
 	}
 
-	function loadInitial() {
-		const json = (initialJson ?? '').trim();
+	function loadInitial(source = initialJson) {
+		const json = source.trim();
+		const tag = compactField ? LOAD_FIELD : undefined;
 		let applied = false;
 		if (json && json !== '{}') {
 			try {
 				const state = editor.parseEditorState(json);
 				if (!state.isEmpty()) {
-					editor.setEditorState(state);
+					editor.setEditorState(state, { tag });
 					applied = true;
 				}
 			} catch {
@@ -395,30 +474,29 @@
 			editor.update(
 				() => {
 					const root = getRoot();
+					if (compactField) root.clear();
 					if (root.getChildrenSize() === 0) root.append(createParagraphNode());
 				},
-				{ discrete: true }
+				{ discrete: true, tag }
 			);
 		}
+		clearTimeout(changeTimer);
+		changeTimer = undefined;
 		const [j, h] = serialize();
 		onReady?.(j, h);
 	}
 
 	onMount(() => {
+		try {
+			toolbarOpen = localStorage.getItem(toolbarPreference) === 'shown';
+		} catch {
+			// The toolbar is still usable without browser storage.
+		}
+
 		editor = createEditor({
 			namespace: 'pocketpress',
 			theme,
-			nodes: [
-				HeadingNode,
-				QuoteNode,
-				ListNode,
-				ListItemNode,
-				LinkNode,
-				CodeNode,
-				CodeHighlightNode,
-				ImageNode,
-				HorizontalRuleNode
-			],
+			nodes: POST_NODES,
 			onError: (error) => console.error('[LexicalEditor]', error)
 		});
 		editor.setRootElement(rootEl);
@@ -428,6 +506,14 @@
 			registerHistory(editor, createEmptyHistoryState(), 1000),
 			registerList(editor),
 			registerMarkdownShortcuts(editor, MARKDOWN_TRANSFORMERS),
+			editor.registerCommand(CAN_UNDO_COMMAND, (value) => {
+				canUndo = value;
+				return false;
+			}, COMMAND_PRIORITY_LOW),
+			editor.registerCommand(CAN_REDO_COMMAND, (value) => {
+				canRedo = value;
+				return false;
+			}, COMMAND_PRIORITY_LOW),
 			editor.registerCommand(
 				TOGGLE_LINK_COMMAND,
 				(payload) => {
@@ -503,30 +589,49 @@
 				},
 				COMMAND_PRIORITY_HIGH
 			),
-			editor.registerUpdateListener(({ editorState, dirtyElements, dirtyLeaves }) => {
+			editor.registerUpdateListener(({ editorState, dirtyElements, dirtyLeaves, tags }) => {
 				editorState.read(() => refreshToolbar());
 				scheduleUiSync();
-				if (dirtyElements.size === 0 && dirtyLeaves.size === 0) return;
+				if (tags.has(LOAD_FIELD) || (dirtyElements.size === 0 && dirtyLeaves.size === 0)) return;
 				scheduleChange();
 			}),
 			editor.registerRootListener((next, prev) => {
 				if (prev) {
 					prev.removeEventListener('focus', onEditorFocus);
 					prev.removeEventListener('blur', onEditorBlur);
+					prev.removeEventListener('click', selectImage);
+					prev.removeEventListener('keydown', selectImage, true);
+					prev.removeEventListener('pointerdown', startImageResize);
 				}
 				if (next) {
 					next.addEventListener('focus', onEditorFocus);
 					next.addEventListener('blur', onEditorBlur);
+					next.addEventListener('click', selectImage);
+					next.addEventListener('keydown', selectImage, true);
+					next.addEventListener('pointerdown', startImageResize);
 				}
 			})
 		);
 
 		loadInitial();
+		mounted = true;
 		window.addEventListener('scroll', scheduleUiSync, true);
 		window.addEventListener('resize', scheduleUiSync);
 	});
 
+	$effect(() => {
+		const source = initialJson.trim();
+		if (!mounted || !compactField) return;
+		const state = editor.getEditorState();
+		const current = state.read(() => getRoot().getTextContent());
+		if (source ? JSON.stringify(state.toJSON()) !== source : current !== '' || state.read(() => getRoot().getChildrenSize() > 1)) {
+			loadInitial(source);
+			editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
+		}
+	});
+
 	onDestroy(() => {
+		cancelImageResize?.();
 		clearTimeout(changeTimer);
 		cancelAnimationFrame(uiRaf);
 		unregister();
@@ -552,9 +657,166 @@
 		}, 120);
 	}
 
+	function clearImageSelection() {
+		if (!selectedImage) return;
+		cancelImageResize?.();
+		editor.getElementByKey(selectedImage.key)?.removeAttribute('data-selected');
+		selectedImage = null;
+	}
+
+	function selectImage(event: MouseEvent | KeyboardEvent) {
+		const keyboard = event instanceof KeyboardEvent;
+		if (keyboard && event.key !== 'Enter' && event.key !== ' ') return;
+		if (!(event.target instanceof Element) || event.target.closest('[data-resize-corner]')) return;
+		const image = event.target.closest('[data-pp-image]');
+		if (!image) {
+			if (!keyboard) clearImageSelection();
+			return;
+		}
+		event.preventDefault();
+		if (keyboard) event.stopPropagation();
+		editor.update(() => {
+			const node = getNearestNodeFromDOMNode(image);
+			if (!isImageNode(node)) return;
+			clearImageSelection();
+			const key = node.getKey();
+			selectedImage = { key, alt: node.getAltText(), ...node.getLayout() };
+			image.setAttribute('data-selected', '');
+			closeBlockMenu();
+			const selection = createNodeSelection();
+			selection.add(key);
+			addUpdateTag(SKIP_DOM_SELECTION_TAG);
+			setSelection(selection);
+		}, { discrete: true });
+		syncUi();
+		if (keyboard) void tick().then(() => imageWidthInput?.focus());
+	}
+
+	function updateImage(change: { alignment: ImageAlignment } | { width: number | undefined } | { alt: string }) {
+		const key = selectedImage?.key;
+		if (!key) return;
+		editor.update(() => {
+			const image = getNodeByKey(key);
+			if (!isImageNode(image)) return;
+			if ('width' in change) image.setWidth(change.width);
+			else if ('alt' in change) image.setAltText(change.alt);
+			else image.setAlignment(change.alignment);
+		}, { discrete: true, tag: [HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG] });
+	}
+
+	function startImageResize(event: PointerEvent) {
+		if (event.button !== 0 || !event.isPrimary || !selectedImage || cancelImageResize) return;
+		const handle = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-resize-corner]') : null;
+		if (!handle) return;
+		const { key } = selectedImage;
+		const block = editor.getElementByKey(key);
+		const image = block?.querySelector('img');
+		if (!block?.contains(handle) || !image) return;
+		const bounds = image.getBoundingClientRect();
+		const maximumWidth = Math.min(maxImageWidth, Math.floor(block.getBoundingClientRect().width));
+		if (bounds.width <= 0 || bounds.height <= 0 || maximumWidth < minImageWidth) return;
+
+		event.preventDefault();
+		const corner = handle.dataset.resizeCorner ?? '';
+		const horizontal = corner.endsWith('left') ? -1 : 1;
+		const vertical = corner.startsWith('top') ? -1 : 1;
+		const initialWidth = Math.round(bounds.width);
+		const originalStyle = image.style.width;
+		const ratio = bounds.width / bounds.height;
+		const pointerId = event.pointerId;
+		const listeners = new AbortController();
+		const options = { signal: listeners.signal };
+
+		function widthAt(move: PointerEvent) {
+			const dx = (move.clientX - event.clientX) * horizontal;
+			const dy = (move.clientY - event.clientY) * vertical * ratio;
+			const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+			if (Math.abs(delta) < 1) return initialWidth;
+			return Math.max(minImageWidth, Math.min(maximumWidth, Math.round(bounds.width + delta)));
+		}
+
+		const finish = () => {
+			listeners.abort();
+			image.style.width = originalStyle;
+			cancelImageResize = null;
+			if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+		};
+
+		cancelImageResize = finish;
+		window.addEventListener('pointermove', (move) => {
+			if (move.pointerId === pointerId) image.style.width = `${widthAt(move)}px`;
+		}, options);
+		window.addEventListener('pointerup', (up) => {
+			if (up.pointerId !== pointerId) return;
+			const width = widthAt(up);
+			finish();
+			if (width !== initialWidth && selectedImage?.key === key) updateImage({ width });
+		}, options);
+		window.addEventListener('pointercancel', (cancel) => {
+			if (cancel.pointerId === pointerId) finish();
+		}, options);
+		handle.addEventListener('lostpointercapture', finish, options);
+		window.addEventListener('keydown', (key) => {
+			if (key.key === 'Escape') finish();
+		}, options);
+		window.addEventListener('blur', finish, options);
+		handle.setPointerCapture?.(pointerId);
+	}
+
+	function openCrop() {
+		if (!selectedImage) return;
+		const { key } = selectedImage;
+		const image = editor.getElementByKey(key)?.querySelector('img');
+		const src = image?.getAttribute('src');
+		if (image && src) cropTarget = { key, src, alt: image.alt };
+	}
+
+	function applyCrop(src: string) {
+		const target = cropTarget;
+		cropTarget = null;
+		if (!target) return;
+		editor.update(() => {
+			const node = getNodeByKey(target.key);
+			if (isImageNode(node) && node.getSource() === target.src) node.replaceSource(src);
+		}, { discrete: true, tag: [HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG] });
+	}
+
+	function setImageWidth(input: HTMLInputElement) {
+		if (input.validity.badInput) {
+			input.value = selectedImage?.width?.toString() ?? '';
+			return;
+		}
+		const width = input.value === '' ? undefined : Math.max(minImageWidth, Math.min(maxImageWidth, Math.round(input.valueAsNumber)));
+		input.value = width?.toString() ?? '';
+		if (width !== selectedImage?.width) updateImage({ width });
+	}
+
 	// --- Actions -------------------------------------------------------------
+	function toggleToolbar() {
+		toolbarOpen = !toolbarOpen;
+		try {
+			localStorage.setItem(toolbarPreference, toolbarOpen ? 'shown' : 'hidden');
+		} catch {
+			// The current editor still reflects the preference.
+		}
+		scheduleUiSync();
+	}
+
+	function withFormattingSelection(action: () => void) {
+		editor.update(() => {
+			if (!isRangeSelection(getSelection())) {
+				if (lastSelection && getNodeByKey(lastSelection.anchor.key) && getNodeByKey(lastSelection.focus.key)) {
+					setSelection(lastSelection.clone());
+				} else {
+					getRoot().selectEnd();
+				}
+			}
+			action();
+		});
+	}
+
 	function format(type: TextFormatType) {
-		editor.dispatchCommand(FORMAT_TEXT_COMMAND, type);
+		withFormattingSelection(() => editor.dispatchCommand(FORMAT_TEXT_COMMAND, type));
 	}
 
 	function applyBlock(action: BlockAction) {
@@ -592,8 +854,13 @@
 		});
 	}
 
-	function onBlockSelect(event: Event) {
-		applyBlock((event.currentTarget as HTMLSelectElement).value as BlockAction);
+	function selectBlockType(value: string) {
+		const type = blockTypes.find((item) => item.value === value);
+		if (type) withFormattingSelection(() => applyBlock(type.value));
+	}
+
+	function toggleBlockType(type: 'bullet' | 'number' | 'quote') {
+		selectBlockType(blockType === type ? 'paragraph' : type);
 	}
 
 	// --- Block drag/move handle -------------------------------------------------
@@ -635,7 +902,7 @@
 	function editLink() {
 		const url = window.prompt('Link URL (leave blank to remove)', isLink ? '' : 'https://');
 		if (url === null) return;
-		editor.dispatchCommand(TOGGLE_LINK_COMMAND, url.trim() || null);
+		withFormattingSelection(() => editor.dispatchCommand(TOGGLE_LINK_COMMAND, url.trim() || null));
 	}
 
 	async function defaultInsertImage(): Promise<InsertedImage | null> {
@@ -681,9 +948,49 @@
 		openBlockMenu('add', 32, addBtn.top + 30, '');
 	}
 
+	function openFormPicker(slashKey: string | null = null) {
+		formInsertion = { selection: lastSelection?.clone() ?? null, slashKey };
+		closeBlockMenu();
+		formPickerOpen = true;
+	}
+
+	function closeFormPicker() {
+		formPickerOpen = false;
+		formInsertion = null;
+		void tick().then(() => editor?.focus());
+	}
+
+	function insertForm(form: EmbeddedForm) {
+		const target = formInsertion;
+		closeFormPicker();
+		editor.update(() => {
+			addUpdateTag(HISTORY_PUSH_TAG);
+			const node = new FormNode(form);
+			const slashBlock = target?.slashKey ? getNodeByKey(target.slashKey) : null;
+			if (slashBlock && /^\/\S*$/.test(slashBlock.getTextContent())) {
+				slashBlock.replace(node);
+			} else {
+				const selection = target?.selection;
+				if (selection && getNodeByKey(selection.anchor.key) && getNodeByKey(selection.focus.key)) {
+					setSelection(selection.clone());
+				} else {
+					getRoot().selectEnd();
+				}
+				insertNodeToNearestRoot(node);
+			}
+			const next = node.getNextSibling();
+			if (isParagraphNode(next)) next.selectStart();
+			else node.insertAfter(createParagraphNode()).selectStart();
+		});
+	}
+
 	function chooseBlock(action: BlockAction) {
 		const mode = blockMenu.mode;
 		const paraKey = slashParaKey;
+		if (action === 'form') {
+			openFormPicker(mode === 'slash' ? paraKey : null);
+			return;
+		}
 		closeBlockMenu();
 		if (mode === 'slash' && paraKey) {
 			// Strip the "/query" text from the slash paragraph before applying.
@@ -706,13 +1013,105 @@
 	}
 </script>
 
-<div
-	bind:this={containerEl}
-	class={cn(
-		'pp-rt relative rounded-[3px] border bg-white',
-		invalid ? 'border-destructive' : 'border-stone-200'
-	)}
->
+<svelte:window
+	onfocusin={(event) => {
+		if (selectedImage && !cropTarget && event.target instanceof Node && !containerEl?.contains(event.target)) clearImageSelection();
+	}}
+	onkeydown={(event) => {
+		if (event.key !== 'Escape' || !selectedImage || !(event.target instanceof Node) || !containerEl?.contains(event.target)) return;
+		const image = editor.getElementByKey(selectedImage.key);
+		clearImageSelection();
+		image?.focus();
+	}}
+/>
+
+{#snippet formatButtons()}
+	<div class="flex items-center gap-0.5">
+		<button type="button" class="pp-fmt" aria-label="Bold" title="Bold" aria-pressed={isBold} onclick={() => format('bold')}>
+			<Icon name="bold" />
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Italic" title="Italic" aria-pressed={isItalic} onclick={() => format('italic')}>
+			<Icon name="italic" />
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Underline" title="Underline" aria-pressed={isUnderline} onclick={() => format('underline')}>
+			<Icon name="underline" />
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Strikethrough" title="Strikethrough" aria-pressed={isStrikethrough} onclick={() => format('strikethrough')}>
+			<Icon name="strikethrough" />
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Subscript" title="Subscript" aria-pressed={isSubscript} onclick={() => format('subscript')}>
+			<span class="text-[12px]">X<sub class="text-[9px]">2</sub></span>
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Superscript" title="Superscript" aria-pressed={isSuperscript} onclick={() => format('superscript')}>
+			<span class="text-[12px]">X<sup class="text-[9px]">2</sup></span>
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Inline code" title="Inline code" aria-pressed={isCode} onclick={() => format('code')}>
+			<Icon name="code" />
+		</button>
+		<button type="button" class="pp-fmt" aria-label="Link" title="Link" aria-pressed={isLink} onclick={editLink}>
+			<Icon name="link" />
+		</button>
+	</div>
+{/snippet}
+
+<div class="flex flex-wrap items-center gap-1.5 border-b border-stone-100 bg-stone-50/60 px-2.5 py-1 compact:py-0.5">
+	<Button variant="ghost" size="sm" class="gap-1.5 text-xs text-stone-700" onmousedown={(event) => event.preventDefault()} onclick={insertImage}>
+		<Icon name="mediaImage" />
+		Add Media
+	</Button>
+	<Button variant="ghost" size="sm" class="gap-1.5 text-xs text-stone-700" onmousedown={(event) => event.preventDefault()} onclick={() => openFormPicker()}>
+		<Icon name="form" /> Add form
+	</Button>
+	<Button
+		variant="ghost"
+		size="sm"
+		class="ml-auto gap-1.5 text-xs text-stone-600"
+		aria-expanded={toolbarOpen}
+		aria-controls={toolbarOpen ? toolbarId : undefined}
+		onmousedown={(event) => event.preventDefault()}
+		onclick={toggleToolbar}
+	>
+		<Icon name="text" />
+		{toolbarOpen ? 'Hide toolbar' : 'Show toolbar'}
+		<Icon name="navArrowDown" class={cn('size-3 transition-transform', toolbarOpen && 'rotate-180')} />
+	</Button>
+</div>
+{#if toolbarOpen}
+	<div
+		id={toolbarId}
+		role="toolbar"
+		aria-label="Formatting"
+		tabindex="-1"
+		class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-stone-100 bg-card px-3 py-1.5 compact:py-1"
+		onmousedown={(event) => event.preventDefault()}
+	>
+		<div class="flex items-center gap-0.5 border-r border-stone-100 pr-2">
+			<button type="button" class="pp-fmt" aria-label="Undo" title="Undo" disabled={!canUndo} onclick={() => editor.dispatchCommand(UNDO_COMMAND, undefined)}>
+				<Icon name="undo" />
+			</button>
+			<button type="button" class="pp-fmt" aria-label="Redo" title="Redo" disabled={!canRedo} onclick={() => editor.dispatchCommand(REDO_COMMAND, undefined)}>
+				<Icon name="redo" />
+			</button>
+		</div>
+		<Select label="Block type" value={blockType} items={blockTypes} onValueChange={selectBlockType} triggerClass="h-7 min-w-28" />
+		{@render formatButtons()}
+		<div class="flex items-center gap-0.5 border-l border-stone-100 pl-2">
+			<button type="button" class="pp-fmt" aria-label="Bulleted list" title="Bulleted list" aria-pressed={blockType === 'bullet'} onclick={() => toggleBlockType('bullet')}>
+				<Icon name="list" />
+			</button>
+			<button type="button" class="pp-fmt" aria-label="Numbered list" title="Numbered list" aria-pressed={blockType === 'number'} onclick={() => toggleBlockType('number')}>
+				<Icon name="numberedList" />
+			</button>
+			<button type="button" class="pp-fmt" aria-label="Blockquote" title="Blockquote" aria-pressed={blockType === 'quote'} onclick={() => toggleBlockType('quote')}>
+				<Icon name="quote" />
+			</button>
+			<button type="button" class="pp-fmt" aria-label="Insert divider" title="Insert divider" onclick={() => withFormattingSelection(() => applyBlock('hr'))}>
+				<Icon name="minus" />
+			</button>
+		</div>
+	</div>
+{/if}
+<div bind:this={containerEl} class={cn('pp-rt relative rounded-b-lg bg-card', invalid && 'ring-1 ring-inset ring-destructive')}>
 	<div class="relative">
 		{#if addBtn.visible || blockMenu.open || blockHandle.open}
 			<!-- Six-dot block handle: move up / down / delete -->
@@ -737,15 +1136,13 @@
 				onmousedown={(e) => e.preventDefault()}
 				onclick={toggleAddMenu}
 			>
-				<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-					<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-				</svg>
+				<Icon name="plus" />
 			</button>
 		{/if}
 
 		{#if blockHandle.open}
 			<div
-				class="pp-block-menu absolute left-1 z-[7] w-[150px] rounded-[4px] border border-stone-200 bg-white py-1.5"
+				class="pp-block-menu absolute left-1 z-[7] w-[150px] rounded-[4px] border border-stone-200 bg-card py-1.5"
 				style={`top:${blockHandle.top + 30}px`}
 				role="menu"
 				tabindex="-1"
@@ -760,19 +1157,21 @@
 
 		<div
 			bind:this={rootEl}
-			class="pp-editor-content min-h-[260px] py-4 pr-4 pl-12 text-sm leading-relaxed text-stone-800 outline-none"
+			class={cn('pp-editor-content py-4 pr-5 pl-12 text-[15px] leading-[1.65] text-stone-800 outline-none compact:py-3 compact:pr-4 compact:text-sm',
+				compactField ? 'min-h-28' : 'min-h-[310px] sm:min-h-[400px] compact:min-h-[260px] compact:sm:min-h-[320px]')}
 			contenteditable="true"
 			role="textbox"
 			tabindex="0"
 			aria-multiline="true"
 			aria-label={ariaLabel}
+			aria-invalid={invalid}
 			spellcheck="true"
 		></div>
 		{#if contentEmpty}
 			<!-- Overlay uses the SAME padding + typography as the editor, so the
 			     placeholder's first line lands exactly on the first caret line. -->
 			<div
-				class="pointer-events-none absolute inset-0 py-4 pr-4 pl-12 text-sm leading-relaxed text-stone-400 select-none"
+				class="pointer-events-none absolute inset-0 py-4 pr-5 pl-12 text-[15px] leading-[1.65] text-stone-500 select-none compact:py-3 compact:pr-4 compact:text-sm"
 				aria-hidden="true"
 			>
 				<!-- my-2 matches the .pp-p (0.5rem) margin so the text lands on the first caret line. -->
@@ -781,63 +1180,81 @@
 		{/if}
 	</div>
 
+	{#if selectedImage}
+		<div
+			class="pp-inline-toolbar absolute right-3 left-12 z-[6] flex w-fit max-w-[calc(100%-3.75rem)] flex-wrap items-center gap-1 rounded-md border border-stone-200 bg-card p-1 text-xs text-stone-700"
+			style:top={`${imageToolbarTop}px`}
+			role="group"
+			aria-label="Image settings"
+		>
+			{#each imageAlignments as alignment (alignment.value)}
+				<button type="button" class="pp-fmt" aria-label={alignment.label} title={alignment.label}
+					aria-pressed={selectedImage.alignment === alignment.value}
+					onclick={() => { if (selectedImage?.alignment !== alignment.value) updateImage({ alignment: alignment.value }); }}>
+					<Icon name={alignment.icon} />
+				</button>
+			{/each}
+			<label class="ml-1 flex items-center gap-1.5">
+				<span>Width</span>
+				<input
+					bind:this={imageWidthInput}
+					type="number"
+					min={minImageWidth}
+					max={maxImageWidth}
+					value={selectedImage.width ?? ''}
+					placeholder="Auto"
+					aria-label="Image width in pixels"
+					class="h-7 w-[4.25rem] rounded-sm border border-stone-200 bg-card px-1.5 outline-none focus-visible:border-primary"
+					onchange={(event) => setImageWidth(event.currentTarget)}
+					onkeydown={(event) => {
+						if (event.key === 'Enter') {
+							event.preventDefault();
+							setImageWidth(event.currentTarget);
+						}
+					}}
+				/>
+				<span aria-hidden="true">px</span>
+			</label>
+			<Button variant="ghost" size="sm" class="h-7" disabled={selectedImage.width === undefined} onclick={() => updateImage({ width: undefined })}>Reset</Button>
+			<Button variant="ghost" size="sm" class="h-7" onclick={openCrop}><Icon name="crop" /> Crop</Button>
+			<label class="flex items-center gap-1.5 px-1">
+				<span>Alt text</span>
+				<input data-image-alt type="text" value={selectedImage.alt}
+					class="h-7 w-24 rounded-sm border border-stone-200 bg-card px-1.5 outline-none focus-visible:border-primary"
+					onchange={(event) => updateImage({ alt: event.currentTarget.value })}
+					onkeydown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+			</label>
+		</div>
+	{/if}
+	{#if cropTarget}
+		<ImageCropDialog src={cropTarget.src} alt={cropTarget.alt} onApply={applyCrop} onClose={() => { cropTarget = null; }} />
+	{/if}
+
 	<!-- Floating selection toolbar (Payload inline-toolbar-popup) -->
-	{#if floating.visible}
+	{#if !toolbarOpen && floating.visible}
 		<div
 			bind:this={floatingEl}
-			class="pp-inline-toolbar absolute z-[6] flex items-center gap-0.5 rounded-[4px] border border-stone-200 bg-white p-1"
+			class="pp-inline-toolbar absolute z-[6] flex items-center gap-0.5 rounded-[4px] border border-stone-200 bg-card p-1"
 			style={`left:${floating.left}px; top:${floating.top}px`}
 			role="toolbar"
 			tabindex="-1"
 			aria-label="Formatting"
 			onmousedown={(e) => e.preventDefault()}
 		>
-			<label class="sr-only" for="pp-block-type">Block type</label>
+			<label class="sr-only" for={`${toolbarId}-floating-block-type`}>Block type</label>
 			<select
-				id="pp-block-type"
-				class="mr-0.5 h-6 rounded-[3px] border border-stone-200 bg-white px-1 text-[12px] text-stone-700 outline-none"
+				id={`${toolbarId}-floating-block-type`}
+				class="mr-0.5 h-6 rounded-[3px] border border-stone-200 bg-card px-1 text-[12px] text-stone-700 outline-none"
 				value={blockType}
 				onmousedown={(e) => e.stopPropagation()}
-				onchange={onBlockSelect}
+				onchange={(event) => selectBlockType(event.currentTarget.value)}
 			>
-				<option value="paragraph">Paragraph</option>
-				<option value="h1">Heading 1</option>
-				<option value="h2">Heading 2</option>
-				<option value="h3">Heading 3</option>
-				<option value="bullet">Unordered List</option>
-				<option value="number">Ordered List</option>
-				<option value="quote">Blockquote</option>
-				<option value="code">Code block</option>
+				{#each blockTypes as option (option.value)}
+					<option value={option.value}>{option.label}</option>
+				{/each}
 			</select>
 			<span class="mx-0.5 h-4 w-px bg-stone-200" aria-hidden="true"></span>
-			<button type="button" class="pp-fmt" aria-label="Bold" aria-pressed={isBold} onclick={() => format('bold')}>
-				<span class="text-[13px] font-bold">B</span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Italic" aria-pressed={isItalic} onclick={() => format('italic')}>
-				<span class="font-serif text-[13px] italic">I</span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Underline" aria-pressed={isUnderline} onclick={() => format('underline')}>
-				<span class="text-[13px] underline">U</span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Strikethrough" aria-pressed={isStrikethrough} onclick={() => format('strikethrough')}>
-				<span class="text-[13px] line-through">S</span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Subscript" aria-pressed={isSubscript} onclick={() => format('subscript')}>
-				<span class="text-[12px]">X<sub class="text-[9px]">2</sub></span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Superscript" aria-pressed={isSuperscript} onclick={() => format('superscript')}>
-				<span class="text-[12px]">X<sup class="text-[9px]">2</sup></span>
-			</button>
-			<button type="button" class="pp-fmt" aria-label="Inline code" aria-pressed={isCode} onclick={() => format('code')}>
-				<span class="font-mono text-[11px]">&lt;/&gt;</span>
-			</button>
-			<span class="mx-0.5 h-4 w-px bg-stone-200" aria-hidden="true"></span>
-			<button type="button" class="pp-fmt" aria-label="Link" aria-pressed={isLink} onclick={editLink}>
-				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4" aria-hidden="true">
-					<path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1" />
-					<path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1" />
-				</svg>
-			</button>
+			{@render formatButtons()}
 			<span class="pp-caret" class:pp-caret-below={floating.below} aria-hidden="true"></span>
 		</div>
 	{/if}
@@ -845,7 +1262,7 @@
 	<!-- Link editor popover (caret inside a link): URL + edit + remove -->
 	{#if linkPopover.visible}
 		<div
-			class="pp-inline-toolbar absolute z-[6] flex items-center gap-1.5 rounded-[4px] border border-stone-200 bg-white px-2 py-1.5 text-[13px]"
+			class="pp-inline-toolbar absolute z-[6] flex items-center gap-1.5 rounded-[4px] border border-stone-200 bg-card px-2 py-1.5 text-[13px]"
 			style={`left:${linkPopover.left}px; top:${linkPopover.top}px`}
 			onmousedown={(e) => e.preventDefault()}
 			role="toolbar"
@@ -877,7 +1294,7 @@
 	<!-- Block menu (Payload slash / add-block popup) -->
 	{#if blockMenu.open}
 		<div
-			class="pp-block-menu absolute z-[7] w-[210px] overflow-y-auto rounded-[4px] border border-stone-200 bg-white py-1.5"
+			class="pp-block-menu absolute z-[7] w-[210px] overflow-y-auto rounded-[4px] border border-stone-200 bg-card py-1.5"
 			style={`left:${blockMenu.left}px; top:${blockMenu.top}px; max-height:300px`}
 			role="menu"
 			tabindex="-1"
@@ -911,6 +1328,8 @@
 								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m8 8-4 4 4 4m8-8 4 4-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
 							{:else if item.action === 'hr'}
 								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12h18" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+							{:else if item.action === 'form'}
+								<Icon name="form" class="size-4" />
 							{:else if item.action === 'image'}
 								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="1.6" /><circle cx="9" cy="9" r="2" stroke="currentColor" stroke-width="1.6" /><path d="m21 15-5-5L5 21" stroke="currentColor" stroke-width="1.6" /></svg>
 							{:else}
@@ -928,6 +1347,10 @@
 	{/if}
 </div>
 
+{#if formPickerOpen}
+	<InsertFormPicker onClose={closeFormPicker} onChoose={insertForm} />
+{/if}
+
 <style>
 	.pp-fmt {
 		display: inline-flex;
@@ -935,39 +1358,37 @@
 		justify-content: center;
 		min-width: 24px;
 		height: 24px;
-		border-radius: 3px;
+		border-radius: var(--style-radius-s);
 		color: var(--theme-elevation-600);
 	}
-	.pp-fmt:hover {
+	.pp-fmt:not(:disabled):hover, .pp-fmt:focus-visible {
 		background: var(--theme-elevation-100);
 		color: var(--theme-elevation-900);
 	}
 	.pp-fmt[aria-pressed='true'] {
-		background: var(--theme-elevation-200);
-		color: var(--theme-elevation-900);
+		background: var(--accent);
+		color: var(--primary);
 	}
-	.pp-inline-toolbar {
-		box-shadow:
-			0 1px 2px 1px rgba(0, 0, 0, 0.05),
-			0 4px 8px rgba(0, 0, 0, 0.1);
+	.pp-fmt:disabled {
+		opacity: 0.4;
 	}
+	.pp-inline-toolbar,
 	.pp-block-menu {
-		box-shadow:
-			0 1px 2px 1px rgba(0, 0, 0, 0.05),
-			0 4px 8px rgba(0, 0, 0, 0.1);
+		border-radius: var(--style-radius-m);
+		box-shadow: 0 4px 16px rgb(0 0 0 / 0.1), 0 1px 2px rgb(0 0 0 / 0.06);
 	}
 	.pp-caret {
 		position: absolute;
 		left: 20px;
 		top: -8px;
 		border: 8px solid transparent;
-		border-bottom-color: #fff;
+		border-bottom-color: var(--theme-elevation-0);
 	}
 	.pp-caret-below {
 		top: auto;
 		bottom: -8px;
 		border-bottom-color: transparent;
-		border-top-color: #fff;
+		border-top-color: var(--theme-elevation-0);
 	}
 	:global(.pp-editor-content .pp-hr) {
 		border: 0;

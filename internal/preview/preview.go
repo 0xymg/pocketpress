@@ -54,6 +54,33 @@ func (t *Tokenizer) Mint(postID string, now time.Time) (token string, expiresAt 
 	return token, expiresAt
 }
 
+// Target names the entry and, for an unpublished working copy, its generation.
+// A preview of a discarded copy cannot open a subsequent copy of that entry.
+type Target struct {
+	PostID         string
+	WorkingDraftID string
+}
+
+func (t *Tokenizer) MintWorkingDraft(postID, draftID string, now time.Time) (string, time.Time) {
+	return t.Mint("working:"+postID+":"+draftID, now)
+}
+
+func (t *Tokenizer) VerifyTarget(token string, now time.Time) (Target, error) {
+	subject, err := t.Verify(token, now)
+	if err != nil {
+		return Target{}, err
+	}
+	ref, working := strings.CutPrefix(subject, "working:")
+	if !working {
+		return Target{PostID: subject}, nil
+	}
+	postID, draftID, ok := strings.Cut(ref, ":")
+	if !ok || postID == "" || draftID == "" || strings.Contains(draftID, ":") {
+		return Target{}, ErrInvalidToken
+	}
+	return Target{PostID: postID, WorkingDraftID: draftID}, nil
+}
+
 // Verify checks token's signature and expiry against now and returns the post
 // id it is bound to. Every failure — bad shape, undecodable segment, wrong
 // signature, or expiry at/after now — returns ErrInvalidToken. The caller must
@@ -65,11 +92,11 @@ func (t *Tokenizer) Verify(token string, now time.Time) (postID string, err erro
 		return "", ErrInvalidToken
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
+	if err != nil || base64.RawURLEncoding.EncodeToString(payloadBytes) != parts[0] {
 		return "", ErrInvalidToken
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
+	if err != nil || base64.RawURLEncoding.EncodeToString(sig) != parts[1] {
 		return "", ErrInvalidToken
 	}
 	if !hmac.Equal(sig, t.sign(string(payloadBytes))) {

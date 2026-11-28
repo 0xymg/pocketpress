@@ -40,6 +40,20 @@ export interface User {
 
 export interface SetupStatus {
 	initialized: boolean;
+	branding?: AdminBranding;
+	storage?: SetupDriverOptions;
+	database?: SetupDriverOptions;
+}
+
+export interface SetupDriverOptions {
+	default_driver: string;
+	drivers: string[];
+	needs_connection?: string[];
+}
+
+export interface AdminBranding {
+	title: string;
+	logo: { id: string; url: string } | null;
 }
 
 export interface SetupPayload {
@@ -49,6 +63,10 @@ export interface SetupPayload {
 	owner_email: string;
 	password: string;
 	timezone: string;
+	database_driver?: string;
+	database_connection?: string;
+	database_setup_token?: string;
+	storage_driver?: string;
 }
 
 export interface LoginPayload {
@@ -93,7 +111,7 @@ export class ApiError extends Error {
 	}
 }
 
-async function adminFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function adminFetch<T>(path: string, init?: RequestInit): Promise<T> {
 	// Multipart uploads (media) pass a FormData body and must NOT get a manual
 	// Content-Type — the browser sets `multipart/form-data; boundary=...`
 	// itself. Every other call sends a JSON string body.
@@ -153,12 +171,37 @@ export function login(payload: LoginPayload): Promise<{ user: User }> {
 	});
 }
 
+export interface InvitationDetails {
+	email: string;
+	role: UserRole;
+	expires_at: string;
+}
+
+export function lookupInvitation(token: string): Promise<{ invitation: InvitationDetails }> {
+	return adminFetch('/invitations/lookup', { method: 'POST', body: JSON.stringify({ token }) });
+}
+
+export function acceptInvitation(token: string, name: string, password: string): Promise<{ user: User }> {
+	return adminFetch('/invitations/accept', { method: 'POST', body: JSON.stringify({ token, name, password }) });
+}
+
 export function logout(): Promise<void> {
 	return adminFetch<void>('/auth/logout', { method: 'POST' });
 }
 
 export function getMe(): Promise<{ user: User }> {
 	return adminFetch<{ user: User }>('/auth/me');
+}
+
+export interface AccountUpdate {
+	name?: string;
+	email?: string;
+	current_password?: string;
+	new_password?: string;
+}
+
+export function updateAccount(payload: AccountUpdate): Promise<{ user: User }> {
+	return adminFetch('/auth/me', { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
 export function listUsers(): Promise<{ users: User[] }> {
@@ -177,6 +220,37 @@ export function updateUser(id: string, payload: UpdateUserPayload): Promise<{ us
 		method: 'PATCH',
 		body: JSON.stringify(payload)
 	});
+}
+
+export interface UserInvitation {
+	id: string;
+	email: string;
+	role: UserRole;
+	status: 'pending' | 'expired';
+	created_at: string;
+	expires_at: string;
+}
+
+export interface IssuedInvitation {
+	invitation: UserInvitation;
+	invite_url: string;
+	delivery: 'manual' | 'sent' | 'failed';
+}
+
+export function listInvitations(): Promise<{ invitations: UserInvitation[]; smtp_configured: boolean }> {
+	return adminFetch('/invitations');
+}
+
+export function createInvitation(email: string, role: UserRole): Promise<IssuedInvitation> {
+	return adminFetch('/invitations', { method: 'POST', body: JSON.stringify({ email, role }) });
+}
+
+export function reissueInvitation(id: string): Promise<IssuedInvitation> {
+	return adminFetch(`/invitations/${encodeURIComponent(id)}/reissue`, { method: 'POST' });
+}
+
+export function revokeInvitation(id: string): Promise<void> {
+	return adminFetch(`/invitations/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +297,7 @@ export interface PostTaxonomyRef {
 	slug: string;
 }
 
+export type PostKind = 'post' | 'page';
 export type PostStatus = 'draft' | 'scheduled' | 'published' | 'archived';
 
 /** Media reference embedded on a post's cover_image/og_image (Phase 4 media contract). */
@@ -235,6 +310,7 @@ export interface PostMediaRef {
 }
 
 export interface PostSummary {
+	kind?: PostKind;
 	id: string;
 	title: string;
 	slug: string;
@@ -253,14 +329,25 @@ export interface PostSummary {
 }
 
 export interface PostFull extends PostSummary {
+	custom_fields?: Record<string, CustomFieldValue>;
 	/** Canonical editor document — serialized Lexical editor state JSON. */
 	content_json: string;
 	/** Server-sanitized HTML for immediate rendering. */
 	content_html: string;
 	seo_title: string;
 	seo_description: string;
+	seo_noindex?: boolean;
 	canonical_url: string;
 }
+
+export interface PostRevisionSummary {
+	id: string;
+	title: string;
+	editor_name: string;
+	created_at: string;
+}
+
+export type PostRevision = Pick<PostFull, 'id' | 'title' | 'excerpt' | 'content_json' | 'content_html' | 'custom_fields'>;
 
 export interface PostListMeta {
 	page: number;
@@ -275,6 +362,7 @@ export interface PostListResult {
 }
 
 export interface PostListParams {
+	kind?: PostKind;
 	page?: number;
 	per_page?: number;
 	status?: PostStatus;
@@ -285,6 +373,7 @@ export interface PostListParams {
 }
 
 export interface PostPayload {
+	custom_fields?: Record<string, CustomFieldValue>;
 	title: string;
 	slug?: string;
 	excerpt?: string;
@@ -301,6 +390,7 @@ export interface PostPayload {
 	featured?: boolean;
 	seo_title?: string;
 	seo_description?: string;
+	seo_noindex?: boolean;
 	canonical_url?: string;
 	/** Media id to set as the cover image; "" clears it; omitted leaves it unchanged. */
 	cover_image?: string;
@@ -371,6 +461,7 @@ export function listAuthors(): Promise<{ authors: Author[] }> {
 
 export function listPosts(params: PostListParams = {}): Promise<PostListResult> {
 	const qs = buildQuery({
+		kind: params.kind,
 		page: params.page,
 		per_page: params.per_page,
 		status: params.status,
@@ -381,7 +472,7 @@ export function listPosts(params: PostListParams = {}): Promise<PostListResult> 
 	return adminFetch<PostListResult>(`/posts${qs}`);
 }
 
-export function createPost(payload: PostPayload): Promise<{ post: PostFull }> {
+export function createPost(payload: PostPayload & { kind?: PostKind }): Promise<{ post: PostFull }> {
 	return adminFetch<{ post: PostFull }>('/posts', {
 		method: 'POST',
 		body: JSON.stringify(payload)
@@ -392,7 +483,15 @@ export function getPost(id: string): Promise<{ post: PostFull }> {
 	return adminFetch<{ post: PostFull }>(`/posts/${id}`);
 }
 
-export function updatePost(id: string, payload: Partial<PostPayload>): Promise<{ post: PostFull }> {
+export function listPostRevisions(id: string, signal?: AbortSignal): Promise<{ revisions: PostRevisionSummary[] }> {
+	return adminFetch(`/posts/${id}/revisions`, { signal });
+}
+
+export function getPostRevision(id: string, revisionId: string, signal?: AbortSignal): Promise<{ revision: PostRevision }> {
+	return adminFetch(`/posts/${id}/revisions/${revisionId}`, { signal });
+}
+
+export function updatePost(id: string, payload: Partial<PostPayload> & { expected_status?: PostStatus }): Promise<{ post: PostFull }> {
 	return adminFetch<{ post: PostFull }>(`/posts/${id}`, {
 		method: 'PATCH',
 		body: JSON.stringify(payload)
@@ -443,12 +542,65 @@ export function archivePost(id: string): Promise<{ post: PostFull }> {
 export interface PreviewTokenResult {
 	token: string;
 	expires_at: string;
+	preview_api_path?: string;
 	/** null when no preview_url_template is configured in settings. */
 	preview_url: string | null;
 }
 
 export function createPreviewToken(id: string): Promise<PreviewTokenResult> {
 	return adminFetch<PreviewTokenResult>(`/posts/${id}/preview-token`, { method: 'POST' });
+}
+
+export interface WorkingDraft {
+	id: string;
+	updated_at: string;
+	scheduled_for: string | null;
+}
+
+export interface WorkingDraftResult {
+	post: PostFull;
+	working_draft: WorkingDraft;
+}
+
+function workingDraftPath(id: string) {
+	return `/posts/${id}/working-draft`;
+}
+
+function draftHeaders(draft: WorkingDraft | null): Record<string, string> {
+	return draft ? { 'If-Match': `"${draft.updated_at}"` } : { 'If-None-Match': '*' };
+}
+
+export async function getWorkingDraft(id: string): Promise<WorkingDraftResult | null> {
+	try {
+		return await adminFetch<WorkingDraftResult>(workingDraftPath(id));
+	} catch (error) {
+		if (error instanceof ApiError && error.status === 404) return null;
+		throw error;
+	}
+}
+
+export function saveWorkingDraft(id: string, payload: Partial<PostPayload>, previous: WorkingDraft | null): Promise<WorkingDraftResult> {
+	return adminFetch(workingDraftPath(id), {
+		method: 'PATCH', headers: draftHeaders(previous), body: JSON.stringify(payload)
+	});
+}
+
+export function discardWorkingDraft(id: string, draft: WorkingDraft): Promise<void> {
+	return adminFetch(workingDraftPath(id), { method: 'DELETE', headers: draftHeaders(draft) });
+}
+
+export function publishWorkingDraft(id: string, draft: WorkingDraft): Promise<{ post: PostFull }> {
+	return adminFetch(workingDraftPath(id) + '/publish', { method: 'POST', headers: draftHeaders(draft) });
+}
+
+export function scheduleWorkingDraft(id: string, draft: WorkingDraft, payload: SchedulePostPayload): Promise<WorkingDraftResult> {
+	return adminFetch(workingDraftPath(id) + '/schedule', {
+		method: 'POST', headers: draftHeaders(draft), body: JSON.stringify(payload)
+	});
+}
+
+export function previewWorkingDraft(id: string): Promise<PreviewTokenResult> {
+	return adminFetch(workingDraftPath(id) + '/preview-token', { method: 'POST' });
 }
 
 // ---------------------------------------------------------------------------
@@ -465,14 +617,58 @@ export interface Settings {
 	cors_origins: string[];
 	public_api_enabled: boolean;
 	preview_url_template: string | null;
+	post_url_template: string | null;
+	page_url_template?: string | null;
 	webhook_user_agent: string;
 }
 
 /** PATCH is partial — send only the fields being changed. */
 export type SettingsPayload = Partial<Settings>;
 
+export interface MarkdownImportPayload {
+	filename: string;
+	markdown: string;
+	content_json: string;
+	content_html: string;
+	title?: string;
+	slug?: string;
+}
+
+export interface ImportTerm {
+	name: string;
+	slug: string;
+	existing_id: string;
+}
+
+export interface MarkdownImportPreview {
+	title: string;
+	slug: string;
+	excerpt: string;
+	content_json: string;
+	content_html: string;
+	categories: ImportTerm[];
+	tags: ImportTerm[];
+	warnings: string[];
+	errors: Record<string, string>;
+}
+
+export function previewMarkdownImport(payload: MarkdownImportPayload): Promise<{ preview: MarkdownImportPreview }> {
+	return adminFetch('/posts/import/markdown/preview', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function importMarkdown(payload: MarkdownImportPayload): Promise<{ post: PostFull }> {
+	return adminFetch('/posts/import/markdown', { method: 'POST', body: JSON.stringify(payload) });
+}
+
 export function getSettings(): Promise<{ settings: Settings }> {
 	return adminFetch<{ settings: Settings }>('/settings');
+}
+
+export function setAdminLogo(logoId: string | null): Promise<{ branding: AdminBranding }> {
+	return adminFetch('/settings/branding', {
+		method: 'PUT',
+		body: JSON.stringify({ logo_id: logoId })
+	});
 }
 
 export function updateSettings(payload: SettingsPayload): Promise<{ settings: Settings }> {
@@ -489,6 +685,7 @@ export function updateSettings(payload: SettingsPayload): Promise<{ settings: Se
 // ---------------------------------------------------------------------------
 
 export interface Media {
+	folder_id?: string;
 	id: string;
 	url: string;
 	filename: string;
@@ -512,7 +709,14 @@ export interface MediaListResult {
 	meta: MediaListMeta;
 }
 
+export type MediaSort = 'name' | 'type' | 'size' | 'date';
+export type MediaOrder = 'asc' | 'desc';
+
 export interface MediaListParams {
+	sort?: MediaSort;
+	order?: MediaOrder;
+	/** An empty folder ID selects root files. Omit it to search across folders. */
+	folder_id?: string;
 	page?: number;
 	per_page?: number;
 	search?: string;
@@ -524,18 +728,23 @@ export function listMedia(params: MediaListParams = {}): Promise<MediaListResult
 	const qs = buildQuery({
 		page: params.page,
 		per_page: params.per_page ?? MEDIA_DEFAULT_PER_PAGE,
-		search: params.search
+		search: params.search,
+		sort: params.sort,
+		order: params.order
 	});
-	return adminFetch<MediaListResult>(`/media${qs}`);
+	const folder = params.folder_id === undefined ? '' : `&folder_id=${encodeURIComponent(params.folder_id)}`;
+	return adminFetch<MediaListResult>(`/media${qs}${folder}`);
 }
 
 /** Uploads a single file. Callers doing multi-file uploads await these sequentially. */
-export function uploadMedia(file: File): Promise<{ media: Media }> {
+export function uploadMedia(file: File, signal?: AbortSignal, folderId?: string): Promise<{ media: Media }> {
 	const formData = new FormData();
 	formData.append('file', file);
+	if (folderId) formData.append('folder_id', folderId);
 	return adminFetch<{ media: Media }>('/media', {
 		method: 'POST',
-		body: formData
+		body: formData,
+		signal
 	});
 }
 
@@ -557,13 +766,16 @@ export function deleteMedia(id: string): Promise<void> {
 // `Webhook` itself has no secret field at all.
 // ---------------------------------------------------------------------------
 
-export type WebhookEvent = 'post.published' | 'post.updated' | 'post.unpublished' | 'post.deleted';
+export type WebhookEvent = 'post.published' | 'post.updated' | 'post.unpublished' | 'post.deleted'
+	| 'page.published' | 'page.updated' | 'page.unpublished' | 'page.deleted';
 
 export interface Webhook {
 	id: string;
 	name: string;
 	url: string;
 	events: WebhookEvent[];
+	category_ids: string[];
+	tag_ids: string[];
 	active: boolean;
 	created_at: string;
 }
@@ -572,6 +784,8 @@ export interface WebhookPayload {
 	name: string;
 	url: string;
 	events: WebhookEvent[];
+	category_ids?: string[];
+	tag_ids?: string[];
 	active?: boolean;
 }
 
@@ -662,4 +876,111 @@ export function listDeliveries(
 /** 202 — allowed on failed deliveries only; the server 400s otherwise. */
 export function retryDelivery(deliveryId: string): Promise<void> {
 	return adminFetch<void>(`/deliveries/${deliveryId}/retry`, { method: 'POST' });
+}
+
+export type BlogExportFormat = 'ghost' | 'wordpress';
+
+export interface ExportImportPost {
+	title: string;
+	slug: string;
+	excerpt: string;
+	categories: string[];
+	tags: string[];
+	content_html: string;
+	content_json?: string;
+}
+
+export interface ExportPreviewPost extends ExportImportPost {
+	slug_taken: boolean;
+	warnings: string[];
+	unavailable?: string;
+}
+
+export interface ImportedDraft {
+	id: string;
+	title: string;
+	slug: string;
+}
+
+export function previewBlogExport(file: File, format: BlogExportFormat, sourceUrl: string):
+	Promise<{ posts: ExportPreviewPost[]; skipped: number }> {
+	const query = new URLSearchParams({ format });
+	if (sourceUrl.trim()) query.set('source_url', sourceUrl.trim());
+	return adminFetch('/posts/import/export/preview?' + query.toString(), {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/octet-stream' },
+		body: file
+	});
+}
+
+export function importBlogExport(posts: ExportImportPost[]): Promise<{ posts: ImportedDraft[] }> {
+	return adminFetch('/posts/import/export', { method: 'POST', body: JSON.stringify({ posts }) });
+}
+
+export type CustomFieldValue = string | number | boolean | CustomFieldValue[] | { [key: string]: CustomFieldValue } | null;
+export type { CustomFieldType } from './custom-field-types';
+import type { CustomFieldType } from './custom-field-types';
+export type CustomFieldGroupKind = PostKind | 'both';
+export interface CustomFieldDefinition {
+	key: string;
+	label: string;
+	type: CustomFieldType;
+	required: boolean;
+	options?: string[];
+	default?: CustomFieldValue;
+	instructions?: string;
+	min?: number;
+	max?: number;
+	step?: number;
+	fields?: CustomFieldDefinition[];
+	layouts?: CustomFieldLayout[];
+}
+export interface CustomFieldLayout {
+	key: string;
+	label: string;
+	fields: CustomFieldDefinition[];
+}
+export interface CustomFieldGroup {
+	id: string;
+	name: string;
+	kind: CustomFieldGroupKind;
+	fields: CustomFieldDefinition[];
+}
+
+export function listCustomFieldGroups(kind?: CustomFieldGroupKind): Promise<{ groups: CustomFieldGroup[] }> {
+	return adminFetch('/custom-field-groups' + buildQuery({ kind }));
+}
+
+export function saveCustomFieldGroup({ id, ...fields }: CustomFieldGroup): Promise<{ group: CustomFieldGroup }> {
+	return adminFetch(id ? `/custom-field-groups/${id}` : '/custom-field-groups', {
+		method: id ? 'PUT' : 'POST', body: JSON.stringify(fields)
+	});
+}
+
+export type AgentScope = 'content:read' | 'draft:write' | 'media:read' | 'media:write' | 'preview:read' | 'content:publish';
+export interface AgentKey {
+	id: string;
+	name: string;
+	prefix: string;
+	scopes: AgentScope[];
+	expires_at: string | null;
+	revoked_at: string | null;
+}
+export interface AgentActivity {
+	id: string;
+	agent_name: string;
+	action: string;
+	created_at: string;
+}
+export function listAgentKeys(): Promise<{ keys: AgentKey[] }> {
+	return adminFetch('/agent-keys');
+}
+export function createAgentKey(name: string, scopes: AgentScope[]): Promise<{ key: AgentKey; token: string }> {
+	return adminFetch('/agent-keys', { method: 'POST', body: JSON.stringify({ name, scopes }) });
+}
+export function revokeAgentKey(id: string): Promise<void> {
+	return adminFetch(`/agent-keys/${id}`, { method: 'DELETE' });
+}
+export function listAgentActivity(id: string): Promise<{ activity: AgentActivity[] }> {
+	return adminFetch(`/posts/${id}/agent-activity`);
 }

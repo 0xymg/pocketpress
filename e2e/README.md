@@ -1,12 +1,16 @@
 # PocketPress e2e
 
 Playwright suite covering the golden path from
-`PocketPress_Development_Plan.md` section 14: setup → categories/tags →
+`PocketPress_Development_Plan.md` section 14: setup → logout/login → categories/tags →
 webhook → post with image → publish → public API → webhook delivery → edit →
-revision → unpublish → 404. One spec, driven through the real admin UI
+revision → unpublish → 404, plus Markdown import: file → read-only preview →
+slug correction → confirmation → editable draft, and WordPress import: review a
+WXR file, select one post, and open the resulting draft. These tests use the real admin UI
 (`admin/src`) wherever a UI exists.
 
 ## Run it
+
+Requires Go, Node.js, and the `sqlite3` CLI (used to verify saved revisions).
 
 ```bash
 cd e2e
@@ -28,9 +32,13 @@ npm test
 
 Run headed to watch it: `npm run test:headed`.
 
+After installing dependencies and Chromium, `make test-e2e` runs the suite
+from the repository root. The CI workflow runs it on every push and pull
+request and uploads `test-results/` traces when a test fails.
+
 ## Layout
 
-- `tests/golden-path.spec.ts` — the one spec.
+- `tests/golden-path.spec.ts` — publishing, discovery, Markdown and WordPress import.
 - `support/global-setup.ts` — builds/starts/stops the PocketPress instance.
 - `support/webhook-receiver.ts` — records raw webhook deliveries.
 - `support/signature.ts` — HMAC-SHA256 verification (`node:crypto`), mirrors

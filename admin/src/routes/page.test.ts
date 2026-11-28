@@ -104,13 +104,13 @@ describe('Dashboard page', () => {
 		expect(screen.getByText('1')).toBeInTheDocument();
 	});
 
-	it('lists recently edited posts linking to their editors', async () => {
+	it('links recently edited posts and pages to their editors', async () => {
 		vi.stubGlobal(
 			'fetch',
 			dashboardFetch({
 				recent: [
 					summary({ id: 'p-1', title: 'First draft' }),
-					summary({ id: 'p-2', title: 'Second draft' })
+					summary({ id: 'p-2', title: 'Landing page', kind: 'page' })
 				]
 			})
 		);
@@ -119,7 +119,7 @@ describe('Dashboard page', () => {
 
 		const link = await screen.findByRole('link', { name: /First draft/ });
 		expect(link).toHaveAttribute('href', '/posts/p-1');
-		expect(screen.getByRole('link', { name: /Second draft/ })).toHaveAttribute('href', '/posts/p-2');
+		expect(screen.getByRole('link', { name: /Landing page/ })).toHaveAttribute('href', '/pages/p-2');
 	});
 
 	it('offers a prominent New post action', () => {

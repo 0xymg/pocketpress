@@ -1,36 +1,39 @@
 openapi: 3.1.0
 info:
-  title: PocketPress Public API
+  title: PocketPress API
   version: "1"
   summary: >-
-    PocketPress's public, unauthenticated, versioned content API. Read-only:
-    posts, categories and tags. Only ever returns published content — see
-    the visibility rule documented on GET /api/v1/posts/{slug}.
+    PocketPress's versioned API for published posts, standalone pages,
+    categories, tags and forms, with public form submissions, token-authenticated previews and admin
+    operations for forms, media folders and account invitations.
   description: >-
-    All `/api/v1/*` responses are `Content-Type: application/json` with an
-    `X-Content-Type-Options: nosniff` header. Errors use a single envelope
+    Content endpoints return JSON. `/api/v1/feed.xml`, `/api/v1/atom.xml`
+    and `/api/v1/sitemap.xml` return XML on success. All responses carry an
+    `X-Content-Type-Options: nosniff` header. Errors use a single JSON envelope
     (see the `Error` schema) with a machine-readable `code`.
 
 
     ## Availability
 
 
-    Every `/api/v1/*` route is disabled (returns `404 api_disabled`) when
+    Public `/api/v1/*` routes return `404 api_disabled` when
     the instance's `public_api_enabled` setting is false, or before the
-    instance has completed first-run setup.
+    instance has completed first-run setup. Authorized preview routes remain
+    available when the public API setting is disabled.
 
 
     ## Caching
 
 
-    List endpoints (`GET /api/v1/posts`, the category/tag-scoped post
+    List endpoints (`GET /api/v1/posts`, `GET /api/v1/pages`, the category/tag-scoped post
     lists, and the categories/tags list and detail endpoints) send
-    `Cache-Control: public, max-age=60`. The post detail endpoint
-    (`GET /api/v1/posts/{slug}`) instead sends
+    `Cache-Control: public, max-age=60`. Content lists with form shortcodes
+    require immediate revalidation and nonblank searches use `no-store`.
+    Published form definitions and visitor submissions use `no-store`.
+    Post and page detail responses send
     `Cache-Control: public, max-age=0, must-revalidate` plus a strong `ETag`
-    (a SHA-256 hash of the post's id and `updated_at`) and honors
-    `If-None-Match`, returning `304 Not Modified` with an empty body when
-    the post is unchanged.
+    (a SHA-256 hash of the response data) and honor `If-None-Match`, returning
+    `304 Not Modified` with an empty body when the entry is unchanged.
 
 
     ## CORS
@@ -42,11 +45,21 @@ info:
     setting. A request whose `Origin` header exactly matches an allowed
     origin gets `Access-Control-Allow-Origin: <origin>`,
     `Vary: Origin` and `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`.
-    A non-matching (or missing) `Origin` gets no CORS headers at all — the
-    request is still served, just not readable cross-origin by a browser.
+    A non-matching origin receives no CORS headers. Read requests still reach
+    the API. A cross-origin submission from a disallowed browser origin is rejected.
     `Access-Control-Allow-Credentials` is never sent: this API is
     cookie-free. An `OPTIONS` preflight request to any in-scope path
-    returns a bare `204 No Content`.
+    returns a bare `204 No Content`. A form submission route allows cross-origin
+    `POST` requests with `Content-Type: application/json` from allowed origins.
+
+
+    ## Admin operations
+
+
+    The documented `/api/admin/v1` forms, media and invitation management routes
+    use a same-origin admin session. Managing invitations requires an owner.
+    Invitation lookup and acceptance take the single-use token in a JSON body.
+    These admin routes operate independently of the public content API setting.
 
 
     ## File URLs
@@ -55,12 +68,230 @@ info:
     `cover_image.url` and `seo.og_image_url` are **relative** paths of the
     form `/api/files/{id}/{filename}` — resolve them against the
     PocketPress instance's own origin (e.g. `PP_PUBLIC_URL`), not against
-    the API consumer's own origin.
+    the API consumer's own origin. Add `width`, `height` or `format` to
+    request a generated image variant. File routes remain public independently
+    of the content API setting.
 servers:
   - url: /
     description: Same-origin (relative to the PocketPress instance's own base URL).
 
 paths:
+  /api/files/{id}/{filename}:
+    get:
+      operationId: getMediaFile
+      summary: Get the original image or a generated variant
+      description: >-
+        Omitting all transformation parameters returns the original bytes.
+        A variant fits within the requested bounds without cropping or
+        upscaling. Each missing dimension defaults to a limit of 2048 pixels.
+        Variants accept static JPEG, PNG and WebP sources up to 16 million
+        pixels and 20 MiB. GIF and animated images use the original URL.
+        HEAD is supported. Variants are cached for 24 hours and accept
+        conditional requests with If-None-Match.
+      tags: [Media]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+          description: Media ID from a PocketPress file URL.
+        - in: path
+          name: filename
+          required: true
+          schema:
+            type: string
+          description: Cosmetic filename. The media ID identifies the stored file.
+        - in: query
+          name: width
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2048
+          description: Maximum output width in pixels.
+        - in: query
+          name: height
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2048
+          description: Maximum output height in pixels.
+        - in: query
+          name: format
+          schema:
+            type: string
+            enum: [jpeg, jpg, png, webp]
+          description: Output format. Omitting it preserves the source format. WebP is lossless and JPEG uses a white background for transparency.
+        - in: header
+          name: If-None-Match
+          schema:
+            type: string
+          description: Variant ETag from a previous response.
+      responses:
+        "200":
+          description: Image bytes.
+          headers:
+            ETag:
+              description: Strong validator for the generated variant bytes.
+              schema:
+                type: string
+            Cache-Control:
+              description: Originals are immutable for one year. Variants are cached for one day.
+              schema:
+                type: string
+          content:
+            image/jpeg: {}
+            image/png: {}
+            image/webp: {}
+            image/gif: {}
+        "304":
+          description: The variant ETag matches. No response body.
+        "400":
+          description: Invalid or repeated transformation parameter (`validation_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: Media ID or source file is missing (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "415":
+          description: Image type or animation is unsupported for transformations (`unsupported_image`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          description: Source exceeds the limits (`image_too_large`) or could not be decoded (`invalid_image`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "503":
+          description: The transformation queue is full or timed out (`image_transform_busy`).
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /api/v1/feed.xml:
+    get:
+      operationId: getRSSFeed
+      summary: RSS 2.0 feed of the latest published posts
+      description: >-
+        Summary feed, newest published first. Requires post_url_template in
+        General settings. Valid canonical URLs override the template. Entry
+        GUIDs remain stable when slugs change. Author names are included via
+        Dublin Core creator; email addresses and full editor documents are omitted.
+        HEAD is also supported. Cache lifetime is 60 seconds.
+      tags: [Discovery]
+      parameters:
+        - $ref: "#/components/parameters/FeedLimit"
+        - $ref: "#/components/parameters/DiscoveryIfNoneMatch"
+      responses:
+        "200":
+          description: RSS 2.0 XML document; an empty feed is valid.
+          headers:
+            ETag:
+              $ref: "#/components/headers/DiscoveryETag"
+            Cache-Control:
+              $ref: "#/components/headers/DiscoveryCache"
+          content:
+            application/rss+xml:
+              schema:
+                type: string
+        "304":
+          $ref: "#/components/responses/DiscoveryNotModified"
+        "404":
+          $ref: "#/components/responses/ApiDisabled"
+        "409":
+          $ref: "#/components/responses/DiscoveryUnconfigured"
+
+  /api/v1/atom.xml:
+    get:
+      operationId: getAtomFeed
+      summary: Atom feed of the latest published posts
+      description: >-
+        Same visibility, ordering, limit and URL rules as the RSS feed.
+        Entries contain plain-text summaries, author names, stable UUID URNs,
+        and RFC3339 published/updated dates. HEAD is also supported.
+      tags: [Discovery]
+      parameters:
+        - $ref: "#/components/parameters/FeedLimit"
+        - $ref: "#/components/parameters/DiscoveryIfNoneMatch"
+      responses:
+        "200":
+          description: Atom XML document; an empty feed is valid.
+          headers:
+            ETag:
+              $ref: "#/components/headers/DiscoveryETag"
+            Cache-Control:
+              $ref: "#/components/headers/DiscoveryCache"
+          content:
+            application/atom+xml:
+              schema:
+                type: string
+        "304":
+          $ref: "#/components/responses/DiscoveryNotModified"
+        "404":
+          $ref: "#/components/responses/ApiDisabled"
+        "409":
+          $ref: "#/components/responses/DiscoveryUnconfigured"
+
+  /api/v1/sitemap.xml:
+    get:
+      operationId: getSitemap
+      summary: XML sitemap of published post and page URLs
+      description: >-
+        Requires post_url_template or page_url_template. Includes publicly visible
+        entries of each configured type up to 50,000, ignoring feed limits and pagination.
+        Configured templates share an origin. Valid canonical URLs
+        override the template; duplicates are merged using their latest lastmod.
+        URLs outside the template's origin are excluded. A larger blog or a
+        document over 50 MiB returns 422 rather than a truncated sitemap.
+        Serve/proxy this document from the product website's origin for crawlers.
+        HEAD is also supported.
+      tags: [Discovery]
+      parameters:
+        - $ref: "#/components/parameters/DiscoveryIfNoneMatch"
+      responses:
+        "200":
+          description: Sitemap XML urlset, including lastmod for each URL.
+          headers:
+            ETag:
+              $ref: "#/components/headers/DiscoveryETag"
+            Cache-Control:
+              $ref: "#/components/headers/DiscoveryCache"
+          content:
+            application/xml:
+              schema:
+                type: string
+        "304":
+          $ref: "#/components/responses/DiscoveryNotModified"
+        "404":
+          $ref: "#/components/responses/ApiDisabled"
+        "409":
+          $ref: "#/components/responses/DiscoveryUnconfigured"
+        "422":
+          description: Sitemap exceeds its post count or uncompressed size limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                error:
+                  code: sitemap_too_large
+                  message: The sitemap exceeds the 50,000 post or 50 MiB limit.
+                  details: null
+
   /healthz:
     get:
       operationId: getHealthz
@@ -99,6 +330,7 @@ paths:
         - $ref: "#/components/parameters/FeaturedFilter"
         - $ref: "#/components/parameters/AuthorFilter"
         - $ref: "#/components/parameters/SortFilter"
+        - $ref: "#/components/parameters/PostSearch"
       responses:
         "200":
           $ref: "#/components/responses/PostList"
@@ -131,7 +363,7 @@ paths:
           description: The post.
           headers:
             ETag:
-              description: Quoted SHA-256 hash of the post's id and updated_at.
+              description: Quoted SHA-256 hash of the serialized post data.
               schema:
                 type: string
             Cache-Control:
@@ -168,6 +400,107 @@ paths:
                 api_disabled:
                   $ref: "#/components/examples/ApiDisabledError"
 
+  /api/v1/pages:
+    get:
+      operationId: listPages
+      summary: List published standalone pages
+      tags: [Pages]
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/AuthorFilter"
+        - $ref: "#/components/parameters/SortFilter"
+        - $ref: "#/components/parameters/PostSearch"
+      responses:
+        "200":
+          $ref: "#/components/responses/PostList"
+        "404":
+          $ref: "#/components/responses/ApiDisabled"
+
+  /api/v1/pages/{slug}:
+    get:
+      operationId: getPageBySlug
+      summary: Get a published standalone page by slug
+      description: Draft, archived and scheduled pages return 404 until published.
+      tags: [Pages]
+      parameters:
+        - $ref: "#/components/parameters/Slug"
+        - name: If-None-Match
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The published page.
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Post"
+        "304":
+          description: The page is unchanged since the ETag in If-None-Match.
+        "404":
+          description: The page is unavailable or the public API is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /api/v1/redirects/{collection}/{slug}:
+    get:
+      operationId: resolveSlugRedirect
+      summary: Resolve a former public slug to the entry's current slug
+      description: >-
+        On a match the API returns a JSON mapping. The consuming frontend
+        constructs its local destination URL and issues the 301 response.
+      tags: [Posts, Pages]
+      parameters:
+        - name: collection
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [posts, pages]
+        - $ref: "#/components/parameters/Slug"
+      responses:
+        "200":
+          description: Current publicly visible redirect target.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [from_slug, to_slug, status]
+                    properties:
+                      from_slug:
+                        type: string
+                      to_slug:
+                        type: string
+                      status:
+                        type: integer
+                        const: 301
+        "404":
+          description: No matching public redirect (redirect_not_found), or the API is disabled (api_disabled).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
   /api/v1/preview/posts/{slug}:
     get:
       operationId: previewPostBySlug
@@ -178,12 +511,14 @@ paths:
         post-scoped preview token — the authorized draft-preview flow. Mint a
         token from the admin API's `POST /api/admin/v1/posts/{id}/preview-token`
         (tokens are HMAC-signed, bound to one post, and expire after 15
-        minutes).
+        minutes). To preview changes to an already published post, mint the
+        token at `POST /api/admin/v1/posts/{id}/working-draft/preview-token`.
+        Use the proposed slug in the returned preview API path. The token is
+        bound to that working copy and stops resolving after publication or discard.
 
 
-        Unlike every other `/api/v1/*` route, this endpoint is **not** gated
-        by `public_api_enabled`: it is an authorized flow and keeps serving
-        previews even when the public content API is switched off.
+        This authorized flow remains available when the public content API is
+        switched off. The page preview route has the same behavior.
 
 
         The response body is the same `Post` shape as GET
@@ -237,6 +572,37 @@ paths:
                   code: post_not_found
                   message: The requested post was not found.
                   details: null
+
+  /api/v1/preview/pages/{slug}:
+    get:
+      operationId: previewPageBySlug
+      summary: Preview a standalone page with a signed token
+      description: >-
+        The page is available at any publication status with a valid token
+        bound to that entry. Mint a 15-minute token using
+        `POST /api/admin/v1/posts/{id}/preview-token`. For a published page's
+        working copy, use `POST /api/admin/v1/posts/{id}/working-draft/preview-token`
+        and its returned preview API path including the proposed slug.
+        Authorized previews remain available when the public content API is disabled.
+      tags: [Pages]
+      parameters:
+        - $ref: "#/components/parameters/Slug"
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/paths/~1api~1v1~1preview~1posts~1{slug}/get/responses/200"
+        "401":
+          $ref: "#/paths/~1api~1v1~1preview~1posts~1{slug}/get/responses/401"
+        "404":
+          description: No page has this slug.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
 
   /api/v1/categories:
     get:
@@ -315,6 +681,7 @@ paths:
         - $ref: "#/components/parameters/FeaturedFilter"
         - $ref: "#/components/parameters/AuthorFilter"
         - $ref: "#/components/parameters/SortFilter"
+        - $ref: "#/components/parameters/PostSearch"
       responses:
         "200":
           $ref: "#/components/responses/PostList"
@@ -411,6 +778,7 @@ paths:
         - $ref: "#/components/parameters/FeaturedFilter"
         - $ref: "#/components/parameters/AuthorFilter"
         - $ref: "#/components/parameters/SortFilter"
+        - $ref: "#/components/parameters/PostSearch"
       responses:
         "200":
           $ref: "#/components/responses/PostList"
@@ -430,8 +798,621 @@ paths:
                 api_disabled:
                   $ref: "#/components/examples/ApiDisabledError"
 
+
+
+
+  /api/v1/forms/{slug}:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    get:
+      operationId: getPublishedForm
+      summary: Load the current published form for the hosted page or a headless frontend
+      tags: [Forms]
+      security: []
+      responses:
+        "200":
+          description: Published schema in display order, including the public widget key when CAPTCHA is enabled.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/PublicForm" }
+        "404": { $ref: "#/components/responses/PublicFormNotFound" }
+        "503": { $ref: "#/components/responses/FormCaptchaUnavailable" }
+
+  /api/v1/forms/{slug}/submissions:
+    parameters: [{ $ref: "#/components/parameters/Slug" }]
+    post:
+      operationId: submitPublicForm
+      summary: Submit visitor responses to a published form
+      description: Send the answers from all steps in one request. The request body limit is 256 KiB.
+      tags: [Forms]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [values]
+              additionalProperties: false
+              properties:
+                values: { $ref: "#/components/schemas/FormValues" }
+                website:
+                  type: string
+                  description: Honeypot. Real visitors leave this field empty.
+                captcha_token:
+                  type: string
+                  writeOnly: true
+                  description: >-
+                    Single-use visitor widget response, required when the published definition
+                    specifies a CAPTCHA provider. Use the form_submit action for Turnstile.
+                    The maximum is 2048 bytes for Turnstile and 32768 bytes for hCaptcha.
+      responses:
+        "201":
+          description: Submission acknowledged.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [submitted]
+                    properties:
+                      submitted: { type: boolean, const: true }
+        "400":
+          description: >-
+            Malformed JSON or invalid answers. A validation_failed response identifies
+            fields by values.<key>. A missing, rejected or reused CAPTCHA response
+            produces an error at details.captcha_token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "403":
+          description: Cross-origin submissions from this browser origin are forbidden (origin_not_allowed).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "404": { $ref: "#/components/responses/PublicFormNotFound" }
+        "409":
+          description: CAPTCHA changed during the submission (form_changed). Reload the published definition.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "413": { $ref: "#/components/responses/FormTooLarge" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+        "429":
+          description: The public submission limit of 10 attempts per minute per client IP was reached (rate_limited).
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "503": { $ref: "#/components/responses/FormCaptchaUnavailable" }
+
+  /api/admin/v1/forms:
+    get:
+      operationId: listAdminForms
+      summary: List forms with their drafts and published definitions
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/FormList" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+    post:
+      operationId: createForm
+      summary: Create a draft form
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FormDefinitionInput" }
+      responses:
+        "201": { $ref: "#/components/responses/AdminFormResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/FormConflict" }
+        "413": { $ref: "#/components/responses/FormTooLarge" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+
+  /api/admin/v1/forms/captcha-providers:
+    get:
+      operationId: listFormCaptchaProviders
+      summary: List configured CAPTCHA providers and their public widget keys
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200":
+          description: Providers available to form editors. Empty when none are configured.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers]
+                properties:
+                  providers:
+                    type: array
+                    items:
+                      type: object
+                      required: [provider, site_key]
+                      properties:
+                        provider: { $ref: "#/components/schemas/CaptchaProvider" }
+                        site_key: { type: string, minLength: 1 }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+
+  /api/admin/v1/forms/{id}:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    get:
+      operationId: getAdminForm
+      summary: Read a form including its current draft
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/AdminFormResult" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+    put:
+      operationId: saveFormDraft
+      summary: Replace the complete draft definition
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FormDefinitionInput" }
+      responses:
+        "200": { $ref: "#/components/responses/AdminFormResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+        "409": { $ref: "#/components/responses/FormConflict" }
+        "413": { $ref: "#/components/responses/FormTooLarge" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+    delete:
+      operationId: deleteForm
+      summary: Delete a form that has no submissions
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "204": { description: Form deleted. }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+        "409": { $ref: "#/components/responses/FormConflict" }
+
+  /api/admin/v1/forms/{id}/publish:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    post:
+      operationId: publishForm
+      summary: Publish the current draft, replacing any live definition
+      description: A selected CAPTCHA provider must be configured on the instance, otherwise publication returns validation_failed at details.captcha_provider.
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/AdminFormResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/forms/{id}/unpublish:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    post:
+      operationId: unpublishForm
+      summary: Close public submissions and remove the live form definition
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/AdminFormResult" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/forms/{id}/submissions:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    get:
+      operationId: listFormSubmissions
+      summary: Read saved visitor responses with their corresponding form definitions
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200": { $ref: "#/components/responses/FormSubmissionList" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/forms/{id}/submissions/{submissionID}:
+    parameters:
+      - $ref: "#/components/parameters/AdminResourceID"
+      - name: submissionID
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: deleteFormSubmission
+      summary: Delete one response belonging to the specified form
+      description: Requires an owner or editor session.
+      tags: [Forms]
+      security: [{ AdminSession: [] }]
+      responses:
+        "204": { description: The response was deleted. }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: This form has no submission with the specified ID (submission_not_found).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/admin/v1/media-folders:
+    get:
+      operationId: listMediaFolders
+      summary: List all media folders and their parent IDs
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200":
+          description: Flat array covering all nesting levels.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [folders]
+                properties:
+                  folders:
+                    type: array
+                    items: { $ref: "#/components/schemas/MediaFolder" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+    post:
+      operationId: createMediaFolder
+      summary: Create a folder in the root or an existing folder
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { $ref: "#/components/schemas/FolderName" }
+                parent_id: { $ref: "#/components/schemas/FolderDestination" }
+      responses:
+        "201": { $ref: "#/components/responses/FolderResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+        "409": { $ref: "#/components/responses/FolderExists" }
+
+  /api/admin/v1/media-folders/{id}:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    patch:
+      operationId: updateMediaFolder
+      summary: Rename a folder or move its subtree to a new parent
+      description: Supply one or both fields. A destination within the folder's own subtree is rejected.
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              anyOf:
+                - required: [name]
+                - required: [parent_id]
+              properties:
+                name: { $ref: "#/components/schemas/FolderName" }
+                parent_id: { $ref: "#/components/schemas/FolderDestination" }
+      responses:
+        "200": { $ref: "#/components/responses/FolderResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+        "409": { $ref: "#/components/responses/FolderExists" }
+    delete:
+      operationId: deleteMediaFolder
+      summary: Delete an empty media folder
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      responses:
+        "204": { description: Empty folder removed. }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+        "409":
+          description: Move the files and subfolders out first (folder_not_empty).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/admin/v1/media/{id}/folder:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    put:
+      operationId: moveLibraryMedia
+      summary: Move a file into a folder or back to the root
+      description: Its public file URL stays stable.
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [folder_id]
+              properties:
+                folder_id: { $ref: "#/components/schemas/FolderDestination" }
+      responses:
+        "200": { $ref: "#/components/responses/MediaResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/media:
+    get:
+      operationId: listLibraryMedia
+      summary: List media across the library or in a single folder
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      parameters:
+        - name: folder_id
+          in: query
+          allowEmptyValue: true
+          description: Omit to search the whole library. An empty value selects root files. A folder ID selects its immediate files.
+          schema: { type: string }
+        - name: search
+          in: query
+          schema: { type: string }
+        - name: sort
+          in: query
+          description: Sort all matching files by original filename, MIME type, byte size, or upload date before pagination.
+          schema: { type: string, enum: [name, type, size, date], default: date }
+        - name: order
+          in: query
+          description: Defaults to descending for date and ascending for the other columns. Ties use the file ID in the same direction.
+          schema: { type: string, enum: [asc, desc] }
+        - $ref: "#/components/parameters/Page"
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 40 }
+      responses:
+        "200":
+          description: Page of media files in the requested order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [media, meta]
+                properties:
+                  media:
+                    type: array
+                    items: { $ref: "#/components/schemas/LibraryMedia" }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+    post:
+      operationId: uploadLibraryMedia
+      summary: Upload an image to the root or a specified folder
+      tags: [Media library]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                folder_id: { $ref: "#/components/schemas/FolderDestination" }
+      responses:
+        "201": { $ref: "#/components/responses/MediaResult" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/invitations:
+    get:
+      operationId: listInvitations
+      summary: List pending and expired invitations as an owner
+      tags: [Invitations]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200":
+          description: Outstanding invitations and whether email delivery is configured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitations, smtp_configured]
+                properties:
+                  invitations:
+                    type: array
+                    items: { $ref: "#/components/schemas/Invitation" }
+                  smtp_configured: { type: boolean }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      operationId: createInvitation
+      summary: Invite an owner or editor
+      description: Creates a seven-day invitation. A pending invitation for the same address must be reissued or revoked.
+      tags: [Invitations]
+      security: [{ AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, role]
+              properties:
+                email: { type: string, format: email }
+                role: { $ref: "#/components/schemas/AccountRole" }
+      responses:
+        "201": { $ref: "#/components/responses/IssuedInvitation" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: The email is in use (email_taken) or already has a pending invitation (invitation_pending).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+
+  /api/admin/v1/invitations/{id}/reissue:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    post:
+      operationId: reissueInvitation
+      summary: Replace an outstanding invitation link and reset its seven-day expiry
+      tags: [Invitations]
+      security: [{ AdminSession: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/IssuedInvitation" }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/invitations/{id}:
+    parameters: [{ $ref: "#/components/parameters/AdminResourceID" }]
+    delete:
+      operationId: revokeInvitation
+      summary: Revoke the link and remove the outstanding invitation
+      tags: [Invitations]
+      security: [{ AdminSession: [] }]
+      responses:
+        "204": { description: Invitation revoked. }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/AdminNotFound" }
+
+  /api/admin/v1/invitations/lookup:
+    post:
+      operationId: lookupInvitation
+      summary: Read the email, role and expiry for an invitation token
+      description: The account creation page can check the token repeatedly until it is consumed or expires.
+      tags: [Invitations]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, writeOnly: true }
+      responses:
+        "200":
+          description: Recipient and permissions associated with the invitation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitation]
+                properties:
+                  invitation: { $ref: "#/components/schemas/InvitationDetails" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/UnavailableInvitation" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+        "429": { $ref: "#/components/responses/InvitationRateLimited" }
+
+  /api/admin/v1/invitations/accept:
+    post:
+      operationId: acceptInvitation
+      summary: Exchange an invitation for a new account and admin session
+      description: The invitation supplies the account email and role. A successful acceptance consumes the token.
+      tags: [Invitations]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, name, password]
+              properties:
+                token: { type: string, writeOnly: true }
+                name: { type: string, minLength: 1 }
+                password: { type: string, format: password, minLength: 10, writeOnly: true }
+      responses:
+        "201":
+          description: Account created and signed in.
+          headers:
+            Set-Cookie:
+              description: HttpOnly pp_session cookie for the new user.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties:
+                  user: { $ref: "#/components/schemas/AdminUser" }
+        "400": { $ref: "#/components/responses/AdminBadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/UnavailableInvitation" }
+        "415": { $ref: "#/components/responses/JsonRequired" }
+        "429": { $ref: "#/components/responses/InvitationRateLimited" }
+
 components:
+  securitySchemes:
+    AdminSession:
+      type: apiKey
+      in: cookie
+      name: pp_session
+  headers:
+    DiscoveryETag:
+      description: Strong hash of the complete XML representation.
+      schema:
+        type: string
+    DiscoveryCache:
+      schema:
+        type: string
+        const: "public, max-age=60"
   parameters:
+    AdminResourceID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    FeedLimit:
+      name: limit
+      in: query
+      description: Latest entries to return; defaults to 20, capped at 100. Invalid/non-positive values use 20.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    DiscoveryIfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: A matching strong/weak ETag, comma-separated ETag list, or * returns 304.
+      schema:
+        type: string
     Slug:
       name: slug
       in: path
@@ -490,6 +1471,19 @@ components:
       description: Restrict to posts by this author's user id.
       schema:
         type: string
+    PostSearch:
+      name: search
+      in: query
+      required: false
+      description: >-
+        Search the title, excerpt and plain-text body of published posts.
+        Every word must match a word prefix, ignoring case and common Latin
+        accents. Search composes with the other filters and sort options.
+        Blank input lists all matching posts. Input with no words or beyond
+        256 characters or 16 words returns an empty list.
+      schema:
+        type: string
+      example: release notes
     SortFilter:
       name: sort
       in: query
@@ -501,13 +1495,180 @@ components:
         default: -published_at
 
   responses:
+    FormTooLarge:
+      description: The JSON body exceeds the request size limit (payload_too_large).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+    PublicFormNotFound:
+      description: Form missing or unpublished (form_not_found), or the public API disabled (api_disabled).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+    FormCaptchaUnavailable:
+      description: The configured CAPTCHA provider or its verification service is unavailable (captcha_unavailable).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+    FormConflict:
+      description: A form with this slug already exists (slug_taken), or this form has submissions that prevent deletion (form_has_submissions).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+    AdminFormResult:
+      description: The form in the admin view.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [form]
+            properties:
+              form: { $ref: "#/components/schemas/AdminForm" }
+
+    FormList:
+      description: Forms in the admin view.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [forms]
+            properties:
+              forms:
+                type: array
+                items: { $ref: "#/components/schemas/AdminForm" }
+
+    FormSubmissionList:
+      description: Saved submissions, including the definition active at submission time.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [submissions, page, per_page, total_items]
+            properties:
+              submissions:
+                type: array
+                items:
+                  type: object
+                  required: [id, form_id, created_at, schema, values]
+                  properties:
+                    id: { type: string }
+                    form_id: { type: string }
+                    created_at: { type: string, format: date-time }
+                    schema: { $ref: "#/components/schemas/PublishedFormDefinition" }
+                    values: { $ref: "#/components/schemas/FormValues" }
+              page: { type: integer }
+              per_page: { type: integer }
+              total_items: { type: integer }
+
+    FolderResult:
+      description: Created or updated media folder.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [folder]
+            properties:
+              folder: { $ref: "#/components/schemas/MediaFolder" }
+    FolderExists:
+      description: A sibling with that name already exists (folder_exists).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    MediaResult:
+      description: Uploaded or moved file.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [media]
+            properties:
+              media: { $ref: "#/components/schemas/LibraryMedia" }
+    IssuedInvitation:
+      description: The newly issued token is available here in the link fragment. The owner can copy the link even if SMTP delivery fails.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [invitation, invite_url, delivery]
+            properties:
+              invitation: { $ref: "#/components/schemas/Invitation" }
+              invite_url:
+                type: string
+                format: uri-reference
+                description: Absolute when a valid PP_PUBLIC_URL is configured, otherwise relative to the CMS.
+              delivery:
+                type: string
+                enum: [manual, sent, failed]
+                description: Manual means SMTP is unconfigured. Sent means the relay accepted the message.
+    InvitationRateLimited:
+      description: Too many failed attempts from this client IP.
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+          description: Seconds before retrying.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    AdminBadRequest:
+      description: Validation failed or the request could not be decoded.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    AdminUnauthorized:
+      description: A valid session cookie is required.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: The session lacks the required role or the browser request is cross-origin.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    AdminNotFound:
+      description: The requested resource is unavailable.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    UnavailableInvitation:
+      description: Unknown, expired, consumed or revoked token (invalid_invitation).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    JsonRequired:
+      description: The endpoint requires application/json.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    DiscoveryNotModified:
+      description: The XML representation is unchanged. No response body.
+      headers:
+        ETag:
+          $ref: "#/components/headers/DiscoveryETag"
+        Cache-Control:
+          $ref: "#/components/headers/DiscoveryCache"
+    DiscoveryUnconfigured:
+      description: Configure a frontend permalink template in General settings first.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: post_url_template_required
+              message: Configure the post URL template in General settings first.
+              details: null
     PostList:
       description: A page of posts.
       headers:
         Cache-Control:
+          description: Nonblank search queries use no-store. Lists containing a form shortcode must revalidate. Other lists are cached for 60 seconds.
           schema:
             type: string
-            const: "public, max-age=60"
+            enum: ["public, max-age=60", "public, max-age=0, must-revalidate", "no-store"]
       content:
         application/json:
           schema:
@@ -541,6 +1702,226 @@ components:
           details: null
 
   schemas:
+    CaptchaProvider:
+      type: string
+      enum: [turnstile, hcaptcha]
+
+    FormStep:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, pattern: "^[a-z][a-z0-9_]{0,63}$" }
+        title: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+
+    FormField:
+      type: object
+      required: [type]
+      properties:
+        key: { type: string, maxLength: 64 }
+        label: { type: string, maxLength: 120 }
+        type: { type: string, enum: [text, textarea, email, number, select, radio, checkbox, date, url, tel] }
+        required: { type: boolean, default: false }
+        step_id:
+          type: string
+          description: ID of this field's step. Required when steps are defined.
+        width:
+          type: string
+          enum: ["", full, half, third]
+          default: full
+          description: Column width. Empty or omitted uses the full row.
+        new_row: { type: boolean, default: false, description: Start this field on a new row. }
+        placeholder: { type: string, maxLength: 200 }
+        help_text: { type: string, maxLength: 500 }
+        min: { type: number, description: Inclusive lower bound for a number field. }
+        max: { type: number, description: Inclusive upper bound. Must be at least min when both are set. }
+        min_length: { type: integer, minimum: 0, maximum: 5000, description: Minimum length in Unicode code points. }
+        max_length: { type: integer, minimum: 0, maximum: 5000, description: Maximum length in Unicode code points. Must be at least min_length when both are set. }
+        options:
+          type: array
+          maxItems: 40
+          items: { type: string, maxLength: 120 }
+          description: Select and radio choices. Published choices are unique and nonempty.
+      allOf:
+        - if: { properties: { type: { const: text } } }
+          then:
+            properties:
+              min_length: { maximum: 500 }
+              max_length: { maximum: 500 }
+        - if: { properties: { type: { enum: [text, textarea] } } }
+          else: { properties: { min_length: false, max_length: false } }
+        - if: { properties: { type: { const: number } } }
+          else: { properties: { min: false, max: false } }
+
+    FormDefinitionInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        slug: { type: string, maxLength: 100, description: Locked after first publication. }
+        steps:
+          type: array
+          maxItems: 12
+          items: { $ref: "#/components/schemas/FormStep" }
+          description: Ordered steps with unique IDs. Omit or send an empty array for a single-page form.
+        captcha_provider:
+          oneOf:
+            - $ref: "#/components/schemas/CaptchaProvider"
+            - { const: "" }
+          description: Omit or send an empty string for a form without a challenge.
+        fields:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/FormField" }
+        submit_label: { type: string, maxLength: 80, default: Submit }
+        success_message: { type: string, maxLength: 500, default: Thank you for your submission. }
+
+    FormDefinition:
+      allOf:
+        - $ref: "#/components/schemas/FormDefinitionInput"
+        - type: object
+          required: [name, slug, fields, submit_label, success_message]
+
+    PublishedFormDefinition:
+      allOf:
+        - $ref: "#/components/schemas/FormDefinition"
+        - type: object
+          properties:
+            captcha_provider: { $ref: "#/components/schemas/CaptchaProvider" }
+            steps:
+              type: array
+              description: Each published step contains at least one field with a matching step_id.
+              items:
+                required: [id, title]
+                properties:
+                  title: { type: string, minLength: 1 }
+            fields:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required: [key, label, type, required]
+                properties:
+                  key: { type: string, pattern: "^[a-z][a-z0-9_]{0,63}$" }
+                  label: { type: string, minLength: 1 }
+                  width: { type: string, enum: [full, half, third] }
+                if: { properties: { type: { enum: [select, radio] } } }
+                then:
+                  required: [options]
+                  properties:
+                    options:
+                      type: array
+                      minItems: 1
+                      uniqueItems: true
+                      items: { type: string, minLength: 1 }
+
+    PublicForm:
+      allOf:
+        - $ref: "#/components/schemas/PublishedFormDefinition"
+        - type: object
+          properties:
+            captcha_site_key: { type: string, minLength: 1, description: Public key for rendering the selected provider's widget. }
+          dependentRequired:
+            captcha_provider: [captcha_site_key]
+            captcha_site_key: [captcha_provider]
+
+    FormValues:
+      type: object
+      description: >-
+        Answers keyed by published field key across all steps. Optional fields may be omitted.
+        Send a JSON number within its inclusive bounds for a number field and a boolean for a checkbox
+        (a required checkbox must be true). Select and radio take one of the published option strings.
+        Dates use YYYY-MM-DD, years 0001 to 9999. URLs must be absolute HTTP(S) with a hostname
+        and at most 2048 characters. Telephone strings allow up to 64 characters, emails 254,
+        text 500 and textarea 5000, subject to configured length bounds.
+      maxProperties: 32
+      additionalProperties: { type: [string, number, boolean, "null"] }
+
+    AdminForm:
+      type: object
+      required: [id, draft, published, slug_locked, created_at, updated_at, published_at, submission_count]
+      properties:
+        id: { type: string }
+        draft: { $ref: "#/components/schemas/FormDefinition" }
+        published:
+          oneOf:
+            - $ref: "#/components/schemas/PublishedFormDefinition"
+            - { type: "null" }
+        slug_locked: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        published_at: { type: [string, "null"], format: date-time }
+        submission_count: { type: integer, minimum: 0 }
+
+    MediaFolder:
+      type: object
+      required: [id, name, parent_id]
+      properties:
+        id: { type: string }
+        name: { $ref: "#/components/schemas/FolderName" }
+        parent_id: { $ref: "#/components/schemas/FolderDestination" }
+
+    FolderName:
+      type: string
+      minLength: 1
+      maxLength: 120
+      description: Trimmed name. Sibling names are case-insensitively unique. Dot names, path separators and control characters are rejected.
+
+    FolderDestination:
+      type: string
+      description: Existing folder ID, or the empty string for the library root.
+
+    LibraryMedia:
+      type: object
+      required: [id, url, filename, mime, size, width, height, alt, created_at]
+      properties:
+        id: { type: string }
+        url: { type: string, format: uri-reference }
+        filename: { type: string }
+        mime: { type: string }
+        size: { type: integer, description: Size in bytes. }
+        width: { type: [integer, "null"] }
+        height: { type: [integer, "null"] }
+        alt: { type: string }
+        created_at: { type: string, format: date-time }
+        folder_id:
+          type: string
+          description: Present when the file belongs to a folder.
+
+    AccountRole:
+      type: string
+      enum: [owner, editor]
+
+    AdminUser:
+      type: object
+      required: [id, name, email, role, active, last_login_at, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: "#/components/schemas/AccountRole" }
+        active: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+
+    InvitationDetails:
+      type: object
+      required: [email, role, expires_at]
+      properties:
+        email: { type: string, format: email }
+        role: { $ref: "#/components/schemas/AccountRole" }
+        expires_at: { type: string, format: date-time }
+
+    Invitation:
+      allOf:
+        - $ref: "#/components/schemas/InvitationDetails"
+        - type: object
+          required: [id, status, created_at]
+          properties:
+            id: { type: string }
+            status: { type: string, enum: [pending, expired] }
+            created_at: { type: string, format: date-time }
+
     Meta:
       type: object
       required: [page, per_page, total_items, total_pages]
@@ -601,7 +1982,11 @@ components:
           type: [string, "null"]
         og_image_url:
           type: [string, "null"]
-          description: Relative file URL of the post's Open Graph image, or null.
+          description: Relative file URL of the Open Graph image, or null. Posts fall back to the cover image URL when no Open Graph image is set.
+        noindex:
+          type: boolean
+          default: false
+          description: Present when search indexing is disabled. A frontend can render the robots noindex directive for this entry.
 
     Post:
       type: object
@@ -653,12 +2038,28 @@ components:
           type: boolean
         seo:
           $ref: "#/components/schemas/Seo"
+        custom_fields:
+          type: object
+          description: Custom values by key. Images use the public image shape and galleries contain arrays of images.
+          additionalProperties:
+            $ref: "#/components/schemas/PublicCustomField"
         published_at:
-          type: string
+          type: [string, "null"]
           format: date-time
         updated_at:
           type: string
           format: date-time
+
+    PublicCustomField:
+      description: Scalar, array or structured field value. Masked password fields and editor-only layout controls are omitted.
+      anyOf:
+        - type: [string, number, boolean, "null"]
+        - type: array
+          items:
+            $ref: "#/components/schemas/PublicCustomField"
+        - type: object
+          additionalProperties:
+            $ref: "#/components/schemas/PublicCustomField"
 
     Category:
       type: object
@@ -703,7 +2104,12 @@ components:
           $ref: "#/components/schemas/Error"
 
 tags:
+  - name: Forms
+  - name: Media library
+  - name: Invitations
+  - name: Discovery
   - name: Health
+  - name: Media
   - name: Posts
   - name: Categories
   - name: Tags

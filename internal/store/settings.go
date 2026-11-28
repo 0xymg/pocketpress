@@ -20,7 +20,10 @@ type Settings struct {
 	CORSOrigins        []string
 	PublicAPIEnabled   bool
 	PreviewURLTemplate string
+	PostURLTemplate    string
+	PageURLTemplate    string
 	WebhookUserAgent   string
+	SetupStorageDriver string
 }
 
 // settingsID is the fixed primary key of the singleton settings row.
@@ -32,7 +35,7 @@ const settingsID = 1
 // is intentional — it is what makes "setup cannot run twice" (see the
 // development plan's Phase 2 acceptance criteria) hold at the storage
 // layer instead of relying only on an application-level check.
-func CreateSettings(ctx context.Context, db *sql.DB, s Settings) (Settings, error) {
+func CreateSettings(ctx context.Context, db DBTX, s Settings) (Settings, error) {
 	corsOrigins, err := marshalCORSOrigins(s.CORSOrigins)
 	if err != nil {
 		return Settings{}, err
@@ -42,11 +45,11 @@ func CreateSettings(ctx context.Context, db *sql.DB, s Settings) (Settings, erro
 		INSERT INTO settings (
 			id, site_name, site_url, admin_title, locale, timezone,
 			default_author, cors_origins, public_api_enabled,
-			preview_url_template, webhook_user_agent
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			preview_url_template, webhook_user_agent, post_url_template, page_url_template, setup_storage_driver
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		settingsID, s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, s.Timezone,
 		nullString(s.DefaultAuthor), corsOrigins, boolToInt(s.PublicAPIEnabled),
-		nullString(s.PreviewURLTemplate), s.WebhookUserAgent,
+		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, nullString(s.PostURLTemplate), nullString(s.PageURLTemplate), nullString(s.SetupStorageDriver),
 	)
 	if err != nil {
 		return Settings{}, fmt.Errorf("insert settings: %w", err)
@@ -61,7 +64,7 @@ func GetSettings(ctx context.Context, db *sql.DB) (Settings, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT site_name, site_url, admin_title, locale, timezone,
 			default_author, cors_origins, public_api_enabled,
-			preview_url_template, webhook_user_agent
+			preview_url_template, webhook_user_agent, post_url_template, page_url_template, setup_storage_driver
 		FROM settings
 		WHERE id = ?`,
 		settingsID,
@@ -73,10 +76,13 @@ func GetSettings(ctx context.Context, db *sql.DB) (Settings, error) {
 		corsOrigins        string
 		publicAPIEnabled   int
 		previewURLTemplate sql.NullString
+		postURLTemplate    sql.NullString
+		pageURLTemplate    sql.NullString
+		setupStorageDriver sql.NullString
 	)
 
 	err := row.Scan(&s.SiteName, &s.SiteURL, &s.AdminTitle, &s.Locale, &s.Timezone,
-		&defaultAuthor, &corsOrigins, &publicAPIEnabled, &previewURLTemplate, &s.WebhookUserAgent,
+		&defaultAuthor, &corsOrigins, &publicAPIEnabled, &previewURLTemplate, &s.WebhookUserAgent, &postURLTemplate, &pageURLTemplate, &setupStorageDriver,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Settings{}, ErrNotFound
@@ -88,6 +94,9 @@ func GetSettings(ctx context.Context, db *sql.DB) (Settings, error) {
 	s.DefaultAuthor = stringOrEmpty(defaultAuthor)
 	s.PublicAPIEnabled = publicAPIEnabled != 0
 	s.PreviewURLTemplate = stringOrEmpty(previewURLTemplate)
+	s.PostURLTemplate = stringOrEmpty(postURLTemplate)
+	s.PageURLTemplate = stringOrEmpty(pageURLTemplate)
+	s.SetupStorageDriver = stringOrEmpty(setupStorageDriver)
 
 	if s.CORSOrigins, err = unmarshalCORSOrigins(corsOrigins); err != nil {
 		return Settings{}, err
@@ -108,11 +117,11 @@ func UpdateSettings(ctx context.Context, db *sql.DB, s Settings) error {
 		UPDATE settings SET
 			site_name = ?, site_url = ?, admin_title = ?, locale = ?, timezone = ?,
 			default_author = ?, cors_origins = ?, public_api_enabled = ?,
-			preview_url_template = ?, webhook_user_agent = ?
+			preview_url_template = ?, webhook_user_agent = ?, post_url_template = ?, page_url_template = ?
 		WHERE id = ?`,
 		s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, s.Timezone,
 		nullString(s.DefaultAuthor), corsOrigins, boolToInt(s.PublicAPIEnabled),
-		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, settingsID,
+		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, nullString(s.PostURLTemplate), nullString(s.PageURLTemplate), settingsID,
 	)
 	if err != nil {
 		return fmt.Errorf("update settings: %w", err)
@@ -124,7 +133,7 @@ func UpdateSettings(ctx context.Context, db *sql.DB, s Settings) error {
 // at least one active owner exists, and the singleton settings row exists.
 // Both must hold, since setup creates them together (see the development
 // plan's "After setup" sequence).
-func IsInitialized(ctx context.Context, db *sql.DB) (bool, error) {
+func IsInitialized(ctx context.Context, db DBTX) (bool, error) {
 	var ownerExists bool
 	if err := db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM users WHERE role = ? AND active = 1)`, RoleOwner,
@@ -143,6 +152,20 @@ func IsInitialized(ctx context.Context, db *sql.DB) (bool, error) {
 	}
 
 	return settingsExists, nil
+}
+
+// GetSetupStorageDriver returns the installer choice, or an empty string
+// when uploads should use the deployment's default.
+func GetSetupStorageDriver(ctx context.Context, db DBTX) (string, error) {
+	var driver sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT setup_storage_driver FROM settings WHERE id = ?`, settingsID).Scan(&driver)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get setup storage driver: %w", err)
+	}
+	return stringOrEmpty(driver), nil
 }
 
 func marshalCORSOrigins(origins []string) (string, error) {

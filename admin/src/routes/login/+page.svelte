@@ -3,6 +3,7 @@
 	import { Input } from '$lib/components/ui/input/index.js';
 	import { Label } from '$lib/components/ui/label/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
+	import AdminLogo from '$lib/components/nav/AdminLogo.svelte';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/auth.svelte';
 
@@ -34,7 +35,10 @@
 <div class="flex min-h-screen items-center justify-center bg-stone-50 px-4">
 	<Card.Root class="w-full max-w-sm">
 		<Card.Header>
-			<h1 class="text-2xl font-semibold text-stone-900">PocketPress</h1>
+			{#if auth.branding.logo}
+				<AdminLogo class="mb-2 h-10 max-w-40 self-start" />
+			{/if}
+			<h1 class="text-2xl font-semibold text-stone-900">{auth.adminTitle}</h1>
 			<Card.Description>Sign in to your writing dashboard.</Card.Description>
 		</Card.Header>
 

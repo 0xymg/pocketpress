@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -12,6 +13,7 @@ import (
 // metadata and optional alt text.
 type Media struct {
 	ID           string
+	FolderID     string
 	FileKey      string // storage-relative key/path (e.g. "2026/08/<id>.png")
 	OriginalName string
 	Mime         string
@@ -30,6 +32,7 @@ type Media struct {
 // exists, to build the storage key the file is saved under.
 type NewMedia struct {
 	ID           string
+	FolderID     string
 	FileKey      string
 	OriginalName string
 	Mime         string
@@ -45,6 +48,7 @@ type NewMedia struct {
 func CreateMedia(ctx context.Context, db DBTX, in NewMedia) (Media, error) {
 	m := Media{
 		ID:           in.ID,
+		FolderID:     in.FolderID,
 		FileKey:      in.FileKey,
 		OriginalName: in.OriginalName,
 		Mime:         in.Mime,
@@ -57,18 +61,19 @@ func CreateMedia(ctx context.Context, db DBTX, in NewMedia) (Media, error) {
 		CreatedAt:    time.Now().UTC(),
 	}
 
-	_, err := db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 		INSERT INTO media (
 			id, file_key, original_name, mime, size, width, height, alt,
-			storage, uploaded_by, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			storage, uploaded_by, created_at, folder_id
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, '')
+		  WHERE ? = '' OR EXISTS (SELECT 1 FROM media_folders WHERE id = ?)`,
 		m.ID, m.FileKey, m.OriginalName, m.Mime, m.Size, nullInt(m.Width), nullInt(m.Height),
-		m.Alt, m.Storage, nullString(m.UploadedBy), formatTime(m.CreatedAt),
+		m.Alt, m.Storage, nullString(m.UploadedBy), formatTime(m.CreatedAt), m.FolderID, m.FolderID, m.FolderID,
 	)
 	if err != nil {
 		return Media{}, fmt.Errorf("insert media: %w", err)
 	}
-	return m, nil
+	return m, requireRowsAffected(res)
 }
 
 // GetMediaByID looks up a media row by id. Returns ErrNotFound if no such
@@ -76,22 +81,60 @@ func CreateMedia(ctx context.Context, db DBTX, in NewMedia) (Media, error) {
 func GetMediaByID(ctx context.Context, db DBTX, id string) (Media, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, file_key, original_name, mime, size, width, height, alt,
-			storage, uploaded_by, created_at
+			storage, uploaded_by, created_at, COALESCE(folder_id, '')
 		FROM media WHERE id = ?`, id)
 	return scanMedia(row)
 }
 
-// ListMedia returns one page of media, newest first (created_at DESC, id
-// DESC tiebreak so ordering stays stable when timestamps collide), limit/
-// offset paginated and optionally filtered by a case-insensitive substring
-// of original_name.
-func ListMedia(ctx context.Context, db DBTX, search string, limit, offset int) ([]Media, error) {
-	where, args := mediaFilterClause(search)
+type MediaFilter struct {
+	Search   string
+	FolderID *string // nil searches every folder; an empty ID selects the root.
+	Sort     MediaSort
+}
+
+// MediaSort's zero value preserves the original newest-first library order.
+type MediaSort struct {
+	column    string
+	ascending bool
+}
+
+func NewMediaSort(field string, ascending bool) (MediaSort, bool) {
+	var column string
+	switch field {
+	case "", "date":
+		column = "created_at"
+	case "name":
+		column = "original_name COLLATE NOCASE"
+	case "type":
+		column = "mime"
+	case "size":
+		column = "size"
+	default:
+		return MediaSort{}, false
+	}
+	return MediaSort{column: column, ascending: ascending}, true
+}
+
+func (s MediaSort) orderBy() string {
+	column := s.column
+	if column == "" {
+		column = "created_at"
+	}
+	direction := " DESC"
+	if s.ascending {
+		direction = " ASC"
+	}
+	return column + direction + ", id" + direction
+}
+
+// ListMedia sorts matching media before pagination. The unique ID tiebreaker
+// keeps files with identical sort values in a consistent order across pages.
+func ListMedia(ctx context.Context, db DBTX, filter MediaFilter, limit, offset int) ([]Media, error) {
+	where, args := mediaFilterClause(filter)
 	query := `
 		SELECT id, file_key, original_name, mime, size, width, height, alt,
-			storage, uploaded_by, created_at
-		FROM media` + where +
-		` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+			storage, uploaded_by, created_at, COALESCE(folder_id, '')
+		FROM media` + where + ` ORDER BY ` + filter.Sort.orderBy() + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -116,8 +159,8 @@ func ListMedia(ctx context.Context, db DBTX, search string, limit, offset int) (
 
 // CountMedia returns how many media rows match search (ignoring
 // pagination), for list response metadata.
-func CountMedia(ctx context.Context, db DBTX, search string) (int, error) {
-	where, args := mediaFilterClause(search)
+func CountMedia(ctx context.Context, db DBTX, filter MediaFilter) (int, error) {
+	where, args := mediaFilterClause(filter)
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM media`+where, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count media: %w", err)
@@ -127,13 +170,21 @@ func CountMedia(ctx context.Context, db DBTX, search string) (int, error) {
 
 // mediaFilterClause builds the shared WHERE clause (and its args) for
 // ListMedia and CountMedia, so both apply identical filtering.
-func mediaFilterClause(search string) (string, []any) {
-	if search == "" {
+func mediaFilterClause(filter MediaFilter) (string, []any) {
+	var conditions []string
+	var args []any
+	if filter.FolderID != nil {
+		conditions = append(conditions, "folder_id IS NULLIF(?, '')")
+		args = append(args, *filter.FolderID)
+	}
+	if filter.Search != "" {
+		conditions = append(conditions, "INSTR(LOWER(original_name), LOWER(?)) > 0")
+		args = append(args, filter.Search)
+	}
+	if len(conditions) == 0 {
 		return "", nil
 	}
-	// INSTR over lowercased text gives a case-insensitive substring match
-	// without exposing LIKE wildcard metacharacters in the search term.
-	return " WHERE INSTR(LOWER(original_name), LOWER(?)) > 0", []any{search}
+	return " WHERE " + strings.Join(conditions, " AND "), args
 }
 
 // UpdateMediaAlt overwrites a media row's alt text. Returns ErrNotFound if
@@ -158,14 +209,18 @@ func DeleteMedia(ctx context.Context, db DBTX, id string) error {
 	return requireRowsAffected(res)
 }
 
-// MediaInUse reports whether id is referenced by any post's cover_image or
-// og_image column. The media service uses this to refuse deleting media
-// still attached to a post (400 "media_in_use").
+// MediaInUse reports references in cover images, Open Graph images, typed
+// custom fields and custom field defaults.
 func MediaInUse(ctx context.Context, db DBTX, id string) (bool, error) {
 	var exists bool
 	err := db.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM posts WHERE cover_image = ? OR og_image = ?)`,
-		id, id,
+		`SELECT EXISTS(SELECT 1 FROM posts WHERE cover_image = ? OR og_image = ?)
+			OR EXISTS (SELECT 1 FROM working_drafts d WHERE ? IN (
+				json_extract(d.snapshot, '$.Row.CoverImage'), json_extract(d.snapshot, '$.Row.OGImage')))
+			OR EXISTS (SELECT 1 FROM custom_field_groups g, json_tree(g.fields) f WHERE f.atom = ? AND (f.key = 'default' OR f.path LIKE '%.default%'))
+			OR EXISTS (SELECT 1 FROM posts p, json_tree(p.custom_fields) f WHERE f.atom = ?)
+			OR EXISTS (SELECT 1 FROM working_drafts d, json_tree(json_extract(d.snapshot, '$.Row.CustomFields')) f WHERE f.atom = ?)`,
+		id, id, id, id, id, id,
 	).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check media in use: %w", err)
@@ -182,7 +237,7 @@ func scanMedia(row rowScanner) (Media, error) {
 		createdAt  string
 	)
 	err := row.Scan(&m.ID, &m.FileKey, &m.OriginalName, &m.Mime, &m.Size, &width, &height,
-		&m.Alt, &m.Storage, &uploadedBy, &createdAt,
+		&m.Alt, &m.Storage, &uploadedBy, &createdAt, &m.FolderID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Media{}, ErrNotFound

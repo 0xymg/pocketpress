@@ -24,7 +24,7 @@ ADMIN    := admin
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev build build-admin ensure-dist test lint clean
+.PHONY: help dev build build-admin ensure-dist test test-e2e lint clean
 
 help: ## Show this help
 	@echo "PocketPress make targets:"
@@ -74,6 +74,9 @@ build: build-admin ## Build the admin SPA and compile the single binary
 test: ensure-dist ## Run Go and admin test suites
 	go test ./...
 	npm test --prefix $(ADMIN)
+
+test-e2e: ## Run the Playwright publishing flow (install e2e dependencies and Chromium first)
+	npm test --prefix e2e
 
 lint: ensure-dist ## Check gofmt, go vet and the admin type-check
 	@echo "Checking gofmt..."

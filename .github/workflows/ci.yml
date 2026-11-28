@@ -53,8 +53,46 @@ jobs:
       - name: go test
         run: go test ./...
 
+  network-databases:
+    name: PostgreSQL and MySQL onboarding
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: pocketpress
+          POSTGRES_PASSWORD: pocketpress-test
+          POSTGRES_DB: pocketpress
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U pocketpress" --health-interval 5s --health-timeout 5s --health-retries 12
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: pocketpress-root-test
+          MYSQL_USER: pocketpress
+          MYSQL_PASSWORD: pocketpress-test
+          MYSQL_DATABASE: pocketpress
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 --silent" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - run: make ensure-dist
+      - name: Allow the isolated MySQL test user to create triggers
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: docker exec -e MYSQL_PWD=pocketpress-root-test "$MYSQL_CONTAINER" mysql -uroot -e "SET GLOBAL log_bin_trust_function_creators=1"
+      - name: Verify both network databases
+        env:
+          PP_TEST_POSTGRES_URL: postgresql://pocketpress:pocketpress-test@127.0.0.1:5432/pocketpress?sslmode=disable
+          PP_TEST_MYSQL_DSN: pocketpress:pocketpress-test@tcp(127.0.0.1:3306)/pocketpress
+        run: go test -v ./internal/http -run '^TestNetworkDatabaseSetup$' -count=1
+
   admin:
-    name: Admin (React)
+    name: Admin (Svelte)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -78,3 +116,88 @@ jobs:
 
       - name: Build
         run: npm run build --prefix admin
+
+  sdk:
+    name: SDK (JavaScript and TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --prefix sdk
+
+      - name: Build and test SDK
+        run: npm test --prefix sdk
+
+      - name: Check npm package
+        run: npm pack ./sdk --dry-run
+
+  production:
+    name: Production (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify production deployment
+        run: python3 e2e/production-smoke.py --compose
+
+  e2e:
+    name: End-to-end (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            admin/package-lock.json
+            e2e/package-lock.json
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix admin
+          npm ci --prefix e2e
+
+      - name: Install Chromium
+        working-directory: e2e
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: Install SQLite CLI for revision assertions
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y sqlite3
+
+      # Global setup builds the real embedded SPA + Go binary and runs it
+      # against a fresh, disposable data directory.
+      - name: Run publishing golden path
+        run: make test-e2e
+
+      - name: Upload failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: e2e/test-results/
+          retention-days: 7
+          if-no-files-found: ignore

@@ -20,6 +20,18 @@ func (h *Handler) handleContentError(w http.ResponseWriter, err error, notFoundM
 		h.validationError(w, ve.Fields)
 		return
 	}
+	if errors.Is(err, content.ErrPostStatusChanged) {
+		middleware.WriteError(w, http.StatusPreconditionFailed, "post_status_changed", "The publishing status changed. Reload the entry before saving.")
+		return
+	}
+	if errors.Is(err, content.ErrWorkingDraftConflict) {
+		middleware.WriteError(w, http.StatusPreconditionFailed, "working_draft_changed", "The working draft changed. Reload it before continuing.")
+		return
+	}
+	if errors.Is(err, content.ErrDraftOnly) {
+		middleware.WriteError(w, http.StatusForbidden, "insufficient_scope", "This credential may edit drafts only.")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		middleware.WriteError(w, http.StatusNotFound, "not_found", notFoundMessage)
 		return

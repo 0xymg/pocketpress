@@ -1,5 +1,5 @@
 import { slugify } from './slugify';
-import type { PostFull, PostMediaRef, PostPayload, PostStatus } from './api';
+import type { CustomFieldValue, PostFull, PostMediaRef, PostPayload, PostStatus } from './api';
 
 export interface PostFormSnapshot {
 	title: string;
@@ -7,6 +7,7 @@ export interface PostFormSnapshot {
 	excerpt: string;
 	/** Serialized Lexical editor state JSON — the field dirty tracking keys on. */
 	contentJson: string;
+	customFields: Record<string, CustomFieldValue>;
 	status: PostStatus;
 	authorId: string;
 	categoryIds: string[];
@@ -14,6 +15,7 @@ export interface PostFormSnapshot {
 	featured: boolean;
 	seoTitle: string;
 	seoDescription: string;
+	noIndex: boolean;
 	canonicalUrl: string;
 	/** Media id of the current cover/OG image, or "" when unset — this (not the object) is what dirty tracking and payload building key on. */
 	coverImageId: string;
@@ -33,11 +35,14 @@ function snapshotsEqual(a: PostFormSnapshot, b: PostFormSnapshot): boolean {
 		a.slug === b.slug &&
 		a.excerpt === b.excerpt &&
 		a.contentJson === b.contentJson &&
+		Object.keys(a.customFields).length === Object.keys(b.customFields).length &&
+		Object.entries(a.customFields).every(([key, value]) => b.customFields[key] === value) &&
 		a.status === b.status &&
 		a.authorId === b.authorId &&
 		a.featured === b.featured &&
 		a.seoTitle === b.seoTitle &&
 		a.seoDescription === b.seoDescription &&
+		a.noIndex === b.noIndex &&
 		a.canonicalUrl === b.canonicalUrl &&
 		a.coverImageId === b.coverImageId &&
 		a.ogImageId === b.ogImageId &&
@@ -70,6 +75,7 @@ export class PostEditorState {
 	 * NOT part of the dirty snapshot — it always moves together with the JSON.
 	 */
 	contentJson = $state('');
+	customFields = $state<Record<string, CustomFieldValue>>({});
 	/** HTML exported from the editor; sent to the server, which re-sanitizes it. */
 	contentHtml = $state('');
 	status = $state<PostStatus>('draft');
@@ -86,6 +92,7 @@ export class PostEditorState {
 	featured = $state(false);
 	seoTitle = $state('');
 	seoDescription = $state('');
+	noIndex = $state(false);
 	canonicalUrl = $state('');
 	/** Currently selected cover/OG image, or null when unset. Assigned directly by PostEditor.svelte after a MediaPicker pick, same as categoryIds/featured. */
 	coverImage = $state<PostMediaRef | null>(null);
@@ -104,6 +111,7 @@ export class PostEditorState {
 			slug: this.slug,
 			excerpt: this.excerpt,
 			contentJson: this.contentJson,
+			customFields: { ...this.customFields },
 			status: this.status,
 			authorId: this.authorId,
 			categoryIds: this.categoryIds,
@@ -111,6 +119,7 @@ export class PostEditorState {
 			featured: this.featured,
 			seoTitle: this.seoTitle,
 			seoDescription: this.seoDescription,
+			noIndex: this.noIndex,
 			canonicalUrl: this.canonicalUrl,
 			coverImageId: this.coverImage?.id ?? '',
 			ogImageId: this.ogImage?.id ?? ''
@@ -169,6 +178,7 @@ export class PostEditorState {
 		this.title = '';
 		this.slug = '';
 		this.excerpt = '';
+		this.customFields = {};
 		this.contentJson = '';
 		this.contentHtml = '';
 		this.status = 'draft';
@@ -182,6 +192,7 @@ export class PostEditorState {
 		this.featured = false;
 		this.seoTitle = '';
 		this.seoDescription = '';
+		this.noIndex = false;
 		this.canonicalUrl = '';
 		this.coverImage = null;
 		this.ogImage = null;
@@ -205,6 +216,7 @@ export class PostEditorState {
 		this.title = post.title;
 		this.slug = post.slug;
 		this.excerpt = post.excerpt;
+		this.customFields = { ...post.custom_fields };
 		this.contentJson = post.content_json ?? '';
 		this.contentHtml = post.content_html ?? '';
 		this.status = post.status;
@@ -218,6 +230,7 @@ export class PostEditorState {
 		this.featured = post.featured;
 		this.seoTitle = post.seo_title;
 		this.seoDescription = post.seo_description;
+		this.noIndex = post.seo_noindex ?? false;
 		this.canonicalUrl = post.canonical_url;
 		this.coverImage = post.cover_image;
 		this.ogImage = post.og_image;
@@ -235,12 +248,44 @@ export class PostEditorState {
 		this.loadFromPost(post);
 	}
 
+	/** Merge only the editor's changes into the server's current working copy. */
+	toWorkingDraftPatch(): Partial<PostPayload> {
+		const base = this.#baseline;
+		const patch: Partial<PostPayload> = {};
+		if (this.title !== base.title) patch.title = this.title;
+		if (this.slug !== base.slug) patch.slug = this.slug;
+		if (this.excerpt !== base.excerpt) patch.excerpt = this.excerpt;
+		if (this.contentJson !== base.contentJson) {
+			patch.content_json = this.contentJson;
+			patch.content_html = this.contentHtml;
+		}
+		if (this.authorId !== base.authorId) patch.author = this.authorId;
+		if (!sameIds(this.categoryIds, base.categoryIds)) patch.categories = this.categoryIds;
+		if (!sameIds(this.tagIds, base.tagIds)) patch.tags = this.tagIds;
+		if (this.featured !== base.featured) patch.featured = this.featured;
+		if (this.seoTitle !== base.seoTitle) patch.seo_title = this.seoTitle;
+		if (this.seoDescription !== base.seoDescription) patch.seo_description = this.seoDescription;
+		if (this.noIndex !== base.noIndex) patch.seo_noindex = this.noIndex;
+		if (this.canonicalUrl !== base.canonicalUrl) patch.canonical_url = this.canonicalUrl;
+		const cover = this.coverImage?.id ?? '';
+		const og = this.ogImage?.id ?? '';
+		if (cover !== base.coverImageId) patch.cover_image = cover;
+		if (og !== base.ogImageId) patch.og_image = og;
+		const fieldChanges: Record<string, CustomFieldValue> = {};
+		for (const key of new Set([...Object.keys(base.customFields), ...Object.keys(this.customFields)])) {
+			if (base.customFields[key] !== this.customFields[key]) fieldChanges[key] = this.customFields[key] ?? null;
+		}
+		if (Object.keys(fieldChanges).length) patch.custom_fields = fieldChanges;
+		return patch;
+	}
+
 	toPayload(): PostPayload {
 		return {
 			title: this.title,
 			slug: this.slug,
 			excerpt: this.excerpt,
 			content_json: this.contentJson,
+			...(Object.keys(this.customFields).length ? { custom_fields: this.customFields } : {}),
 			content_html: this.contentHtml,
 			// No `status` here — status changes only via the dedicated ops
 			// (publish/unpublish/schedule/archive), never through save.
@@ -250,6 +295,7 @@ export class PostEditorState {
 			featured: this.featured,
 			seo_title: this.seoTitle,
 			seo_description: this.seoDescription,
+			seo_noindex: this.noIndex,
 			canonical_url: this.canonicalUrl,
 			// Always send the current value (id or "") rather than omitting when
 			// untouched — simpler than tracking a third "touched" state, and

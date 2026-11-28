@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { auth } from '$lib/auth.svelte';
@@ -29,6 +29,8 @@ const WEBHOOK_A = {
 	name: 'Product website',
 	url: 'https://product.example.com/api/pocketpress-webhook',
 	events: ['post.published', 'post.updated'],
+	category_ids: [],
+	tag_ids: [],
 	active: true,
 	created_at: '2026-08-01T00:00:00Z'
 };
@@ -38,6 +40,8 @@ const WEBHOOK_B = {
 	name: 'Staging',
 	url: 'https://staging.example.com/webhook',
 	events: ['post.deleted'],
+	category_ids: [],
+	tag_ids: [],
 	active: false,
 	created_at: '2026-08-01T00:00:00Z'
 };
@@ -70,6 +74,12 @@ function routedFetch(overrides: {
 	return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		const method = (init?.method ?? 'GET').toUpperCase();
+		if (method === 'GET' && url.endsWith('/categories')) {
+			return jsonResponse(200, true, { categories: [{ id: 'cat-1', name: 'Changelog' }] });
+		}
+		if (method === 'GET' && url.endsWith('/tags')) {
+			return jsonResponse(200, true, { tags: [{ id: 'tag-1', name: 'Worklyn' }] });
+		}
 
 		if (method === 'POST' && url.includes('/rotate-secret')) {
 			return (overrides.rotate ?? (() => jsonResponse(200, true, { secret: 'whsec_rotated999' })))();
@@ -106,6 +116,47 @@ describe('Webhooks settings page', () => {
 		vi.unstubAllGlobals();
 		vi.useRealTimers();
 		auth.user = null;
+	});
+
+	it('creates a webhook with selected category and tag IDs', async () => {
+		auth.user = OWNER;
+		const fetchMock = routedFetch({ list: () => jsonResponse(200, true, { webhooks: [] }) });
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Release notes' } });
+		await fireEvent.input(screen.getByLabelText('URL'), { target: { value: 'https://example.com/webhook' } });
+		await fireEvent.click(screen.getByLabelText('Post published'));
+		await fireEvent.click(await screen.findByRole('checkbox', { name: 'Changelog' }));
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Worklyn' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'New webhook' }));
+		await screen.findByText('whsec_created_abc');
+		const post = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith('/webhooks') && init?.method === 'POST');
+		expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
+			category_ids: ['cat-1'], tag_ids: ['tag-1'], events: ['post.published']
+		});
+	});
+
+	it('shows saved filters and clears a deleted term while retaining other selections', async () => {
+		auth.user = OWNER;
+		const saved = { ...WEBHOOK_A, category_ids: ['cat-deleted'], tag_ids: ['tag-1'] };
+		const fetchMock = routedFetch({
+			list: () => jsonResponse(200, true, { webhooks: [saved] }),
+			patch: () => jsonResponse(200, true, { webhook: { ...saved, category_ids: [] } })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+		await screen.findByText('Category: Deleted category');
+		expect(screen.getByText('Tag: Worklyn')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		const removed = screen.getByRole('checkbox', { name: /Deleted term/ });
+		expect(removed).toBeChecked();
+		const tagGroups = screen.getAllByRole('group', { name: 'Tags' });
+		expect(within(tagGroups[0]).getByRole('checkbox', { name: 'Worklyn' })).toBeChecked();
+		await fireEvent.click(removed);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await screen.findByText('Tag: Worklyn');
+		const patch = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH');
+		expect(JSON.parse(String(patch?.[1]?.body))).toMatchObject({ category_ids: [], tag_ids: ['tag-1'] });
 	});
 
 	it('renders the webhook list with name, url, event badges and active state for an owner', async () => {

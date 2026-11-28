@@ -20,45 +20,66 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"time"
 
+	"github.com/pocketpress/pocketpress/internal/captcha"
 	"github.com/pocketpress/pocketpress/internal/content"
+	"github.com/pocketpress/pocketpress/internal/forms"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/preview"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
-
-// listCacheControl is the Cache-Control value for every endpoint except
-// the post detail endpoint (which has its own ETag-driven caching; see
-// posts.go). This covers the posts list, category/tag-scoped post lists,
-// and the categories/tags list and detail endpoints.
-const listCacheControl = "public, max-age=60"
 
 // Handler serves the public content API. It is constructed once with the
 // content service and the open database handle (needed directly for the
 // settings-driven public_api_enabled gate, which has no other home in the
 // content service).
 type Handler struct {
-	content *content.Service
-	db      *sql.DB
-	preview *preview.Tokenizer
-	logger  *slog.Logger
+	captcha        *captcha.Verifier
+	captchaOrigins []string
+	formBase       string
+	forms          *forms.Service
+	formAttempts   *middleware.RateLimiter
+	trustedProxies []*net.IPNet
+	content        *content.Service
+	db             *sql.DB
+	preview        *preview.Tokenizer
+	logger         *slog.Logger
 }
 
 // New builds a public API Handler. previewTokens verifies the tokens the
 // preview endpoint requires.
-func New(contentSvc *content.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger) *Handler {
+func New(contentSvc *content.Service, formSvc *forms.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger, trustedProxies []*net.IPNet, publicURL string) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Handler{content: contentSvc, db: db, preview: previewTokens, logger: logger}
+	return &Handler{formBase: formBase(publicURL), forms: formSvc, formAttempts: middleware.NewRateLimiter(10, time.Minute), trustedProxies: trustedProxies, content: contentSvc, db: db, preview: previewTokens, logger: logger}
 }
 
 // Register wires every public API route onto mux, each behind the
 // public_api_enabled gate (see gate below).
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.Handle("GET /api/v1/posts", h.gate(h.listPosts))
-	mux.Handle("GET /api/v1/posts/{slug}", h.gate(h.getPost))
+	mux.Handle("GET /api/v1/forms/{slug}", h.gate(h.publicForm))
+	mux.Handle("POST /api/v1/forms/{slug}/submissions", h.gate(h.submitForm))
+	for _, collection := range []struct{ path, kind, redirects string }{
+		{"/api/v1/posts", store.PostKindPost, "/api/v1/redirects/posts/{slug}"},
+		{"/api/v1/pages", store.PostKindPage, "/api/v1/redirects/pages/{slug}"},
+	} {
+		mux.Handle("GET "+collection.redirects, h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.slugRedirect(w, r, collection.kind)
+		}))
+		mux.Handle("GET "+collection.path, h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.listPosts(w, r, collection.kind)
+		}))
+		mux.Handle("GET "+collection.path+"/{slug}", h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.getPost(w, r, collection.kind)
+		}))
+	}
+	mux.Handle("GET /api/v1/feed.xml", h.gate(h.rssFeed))
+	mux.Handle("GET /api/v1/atom.xml", h.gate(h.atomFeed))
+	mux.Handle("GET /api/v1/sitemap.xml", h.gate(h.sitemap))
 
 	mux.Handle("GET /api/v1/categories", h.gate(h.listCategories))
 	mux.Handle("GET /api/v1/categories/{slug}", h.gate(h.getCategory))
@@ -72,7 +93,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// gate: it is an authorized flow (a valid, post-scoped preview token is
 	// required), so it must keep working for a product frontend previewing
 	// drafts even when the public content API is switched off.
-	mux.HandleFunc("GET /api/v1/preview/posts/{slug}", h.previewPost)
+	mux.HandleFunc("GET /api/v1/preview/posts/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		h.previewPost(w, r, false)
+	})
+	mux.HandleFunc("GET /api/v1/preview/pages/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		h.previewPost(w, r, true)
+	})
 }
 
 // gate wraps next so every /api/v1/* request first checks

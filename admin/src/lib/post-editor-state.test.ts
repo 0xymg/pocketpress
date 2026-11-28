@@ -154,6 +154,7 @@ describe('PostEditorState — payload building', () => {
 			featured: true,
 			seo_title: '',
 			seo_description: '',
+			seo_noindex: false,
 			canonical_url: '',
 			cover_image: '',
 			og_image: ''
@@ -229,38 +230,42 @@ describe('PostEditorState — cover/OG image', () => {
 		expect(state.ogImage).toBeNull();
 	});
 
-	it('becomes dirty when a cover image is picked, and its id lands in the payload', () => {
+	it('changes a post cover without assigning an OG override', () => {
 		const state = new PostEditorState();
 		state.loadFromPost(fakePost());
 
 		state.coverImage = PICKED_MEDIA;
 
 		expect(state.dirty).toBe(true);
-		expect(state.toPayload().cover_image).toBe('media-1');
-		expect(state.toPayload().og_image).toBe('');
+		expect(state.toPayload()).toMatchObject({ cover_image: 'media-1', og_image: '' });
+		const patch = state.toWorkingDraftPatch();
+		expect(patch.cover_image).toBe('media-1');
+		expect(patch).not.toHaveProperty('og_image');
 	});
 
-	it('sends an empty string when a previously-set cover image is cleared', () => {
+	it('can clear a post OG override while keeping the cover', () => {
 		const state = new PostEditorState();
-		state.loadFromPost(fakePost({ cover_image: PICKED_MEDIA }));
+		state.loadFromPost(fakePost({
+			cover_image: PICKED_MEDIA,
+			og_image: { ...PICKED_MEDIA, id: 'media-2' }
+		}));
+
+		state.ogImage = null;
+
+		expect(state.dirty).toBe(true);
+		expect(state.toPayload()).toMatchObject({ cover_image: 'media-1', og_image: '' });
+		const patch = state.toWorkingDraftPatch();
+		expect(patch.og_image).toBe('');
+		expect(patch).not.toHaveProperty('cover_image');
+	});
+
+	it('loads an OG-only post without assigning a cover', () => {
+		const state = new PostEditorState();
+		state.loadFromPost(fakePost({ og_image: PICKED_MEDIA }));
+
 		expect(state.dirty).toBe(false);
-
-		state.coverImage = null;
-
-		expect(state.dirty).toBe(true);
-		expect(state.toPayload().cover_image).toBe('');
-	});
-
-	it('tracks the OG image independently of the cover image', () => {
-		const state = new PostEditorState();
-		state.resetForNew('author-1');
-
-		state.ogImage = { ...PICKED_MEDIA, id: 'media-2' };
-
-		expect(state.dirty).toBe(true);
-		const payload = state.toPayload();
-		expect(payload.og_image).toBe('media-2');
-		expect(payload.cover_image).toBe('');
+		expect(state.coverImage).toBeNull();
+		expect(state.ogImage).toEqual(PICKED_MEDIA);
 	});
 
 	it('clears dirty and re-baselines both images after markSaved', () => {
@@ -274,6 +279,14 @@ describe('PostEditorState — cover/OG image', () => {
 		expect(state.dirty).toBe(false);
 		expect(state.coverImage).toEqual(PICKED_MEDIA);
 	});
+});
+
+it('keeps an explicit false when clearing noindex on a working draft', () => {
+	const state = new PostEditorState();
+	state.loadFromPost(fakePost({ seo_noindex: true }));
+	state.noIndex = false;
+	expect(state.dirty).toBe(true);
+	expect(state.toWorkingDraftPatch()).toEqual({ seo_noindex: false });
 });
 
 describe('PostEditorState — status/scheduled_for/published_at (Phase 6 status ops)', () => {

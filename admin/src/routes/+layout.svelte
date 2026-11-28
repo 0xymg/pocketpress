@@ -4,15 +4,20 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { auth } from '$lib/auth.svelte';
-	import { decideRoute } from '$lib/route-guard';
+	import { decideRoute, isHostedForm } from '$lib/route-guard';
 	import AppShell from '$lib/components/nav/AppShell.svelte';
 
 	let { children } = $props();
 
-	// Bootstrap auth state once on mount. auth.init() reads no reactive
-	// state itself, so this effect runs exactly once.
+	const pathname = $derived(page.url.pathname);
+	const publicForm = $derived(isHostedForm(pathname));
+	let bootstrapped = false;
+
 	$effect(() => {
-		auth.init();
+		if (!publicForm && !bootstrapped) {
+			bootstrapped = true;
+			void auth.init();
+		}
 	});
 
 	// Guard flow (plan section 9 — first-run setup): while auth state is
@@ -31,15 +36,17 @@
 		}
 	});
 
-	const pathname = $derived(page.url.pathname);
-	// /login, /setup and the loading splash render full-screen without the
-	// sidebar chrome; every other (authenticated) route gets the AppShell.
-	const isChromeless = $derived(pathname === '/login' || pathname === '/setup');
+	const isChromeless = $derived(pathname === '/login' || pathname === '/setup' || pathname === '/invite');
 </script>
 
-<svelte:head><link rel="icon" href={favicon} /></svelte:head>
+<svelte:head>
+	<title>{publicForm ? 'Form' : auth.adminTitle}</title>
+	<link rel="icon" href={publicForm ? favicon : auth.branding.logo?.url ?? favicon} />
+</svelte:head>
 
-{#if auth.loading}
+{#if publicForm}
+	<div data-sveltekit-reload>{@render children()}</div>
+{:else if auth.loading}
 	<div class="flex min-h-screen items-center justify-center bg-[var(--theme-bg)]">
 		<p class="text-sm text-stone-400">Loading…</p>
 	</div>

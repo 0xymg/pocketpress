@@ -1,10 +1,15 @@
 package content
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 )
+
+// ErrPostStatusChanged prevents a stale editor save from changing an entry
+// after another person published or rescheduled it.
+var ErrPostStatusChanged = errors.New("post status changed")
 
 // ValidationError carries one or more field-level validation failures raised
 // by the content service (required/length checks, slug rules, unknown

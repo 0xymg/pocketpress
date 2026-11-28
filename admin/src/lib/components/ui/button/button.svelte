@@ -3,30 +3,29 @@
 	import type { HTMLAnchorAttributes, HTMLButtonAttributes } from 'svelte/elements';
 	import { tv, type VariantProps } from 'tailwind-variants';
 
-	// Payload-style buttons: near-square (3px radius), no drop shadows, 13px
-	// normal-weight text. In-app actions (Create/Save) are light-grey "pill"
-	// fills (elevation-150) — that's the `default`. The dark elevation-800 fill
-	// is reserved for the big auth CTAs (`primary`). `outline` = Payload's
-	// bordered secondary.
 	export const buttonVariants = tv({
-		base: "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-[3px] text-[13px] font-normal transition-colors disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--theme-bg)]",
+		base: [
+			'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-button border border-transparent',
+			'text-[length:var(--control-font-size)] leading-none font-medium tracking-tight outline-none',
+			'transition-[background-color,border-color,color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+			'disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50',
+			'[&_svg]:pointer-events-none [&_svg]:size-[15px] [&_svg]:shrink-0'
+		],
 		variants: {
 			variant: {
-				default: 'bg-stone-200 text-stone-900 hover:bg-stone-100',
-				primary: 'bg-stone-900 text-[var(--theme-elevation-0)] hover:bg-stone-700',
-				destructive: 'bg-[var(--theme-error-500)] text-white hover:bg-[var(--theme-error-600)]',
-				outline:
-					'border border-stone-900 bg-transparent text-stone-900 hover:border-stone-400 hover:text-stone-600',
-				secondary:
-					'border border-stone-200 bg-stone-100 text-stone-900 hover:bg-stone-200',
-				ghost: 'text-stone-900 hover:bg-stone-100',
-				link: 'text-stone-900 underline-offset-4 hover:underline'
+				default: 'border-control-border bg-control text-foreground shadow-button hover:border-control-border-hover hover:bg-control-hover active:shadow-none',
+				primary: 'border-primary bg-primary text-primary-foreground shadow-button-primary hover:border-primary-hover hover:bg-primary-hover active:shadow-none',
+				destructive: 'border-red-300 bg-red-100 text-red-800 hover:border-destructive hover:bg-red-300',
+				outline: 'border-control-border bg-control text-foreground shadow-button hover:border-control-border-hover hover:bg-control-hover data-[state=open]:bg-control-hover active:shadow-none',
+				secondary: 'bg-secondary text-secondary-foreground hover:bg-control-hover active:bg-accent',
+				ghost: 'text-muted-foreground hover:bg-control-hover hover:text-foreground aria-pressed:bg-accent aria-pressed:text-foreground',
+				link: 'text-foreground underline-offset-4 hover:underline'
 			},
 			size: {
-				default: 'h-8 px-3 py-1',
-				sm: 'h-[26px] rounded-[3px] px-2',
-				lg: 'h-10 rounded-[3px] px-6',
-				icon: 'h-8 w-8'
+				default: 'h-[var(--control-height)] px-3 compact:px-2.5',
+				sm: 'h-[var(--control-height-sm)] px-2.5 text-xs',
+				lg: 'h-[var(--control-height-lg)] px-4',
+				icon: 'size-[var(--control-height-sm)] p-0'
 			}
 		},
 		defaultVariants: {

@@ -20,26 +20,26 @@ const (
 // webhookDTO is the frozen WH shape. The signing secret is never included here
 // (it is returned only by create and rotate-secret).
 type webhookDTO struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	URL       string    `json:"url"`
-	Events    []string  `json:"events"`
-	Active    bool      `json:"active"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	URL         string    `json:"url"`
+	Events      []string  `json:"events"`
+	CategoryIDs []string  `json:"category_ids"`
+	TagIDs      []string  `json:"tag_ids"`
+	Active      bool      `json:"active"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 func toWebhookDTO(w store.Webhook) webhookDTO {
-	events := w.Events
-	if events == nil {
-		events = []string{}
-	}
 	return webhookDTO{
-		ID:        w.ID,
-		Name:      w.Name,
-		URL:       w.URL,
-		Events:    events,
-		Active:    w.Active,
-		CreatedAt: w.CreatedAt,
+		ID:          w.ID,
+		Name:        w.Name,
+		URL:         w.URL,
+		Events:      append([]string{}, w.Events...),
+		CategoryIDs: append([]string{}, w.Filters.CategoryIDs...),
+		TagIDs:      append([]string{}, w.Filters.TagIDs...),
+		Active:      w.Active,
+		CreatedAt:   w.CreatedAt,
 	}
 }
 
@@ -91,10 +91,12 @@ func (h *Handler) listWebhooks(w http.ResponseWriter, r *http.Request) {
 // field is absent.
 func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name   string   `json:"name"`
-		URL    string   `json:"url"`
-		Events []string `json:"events"`
-		Active *bool    `json:"active"`
+		Name        string   `json:"name"`
+		URL         string   `json:"url"`
+		Events      []string `json:"events"`
+		Active      *bool    `json:"active"`
+		CategoryIDs []string `json:"category_ids"`
+		TagIDs      []string `json:"tag_ids"`
 	}
 	if !h.decode(w, r, &req) {
 		return
@@ -106,10 +108,12 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wh, secret, err := h.webhook.Create(r.Context(), webhook.CreateInput{
-		Name:   req.Name,
-		URL:    req.URL,
-		Events: req.Events,
-		Active: active,
+		Name:        req.Name,
+		URL:         req.URL,
+		Events:      req.Events,
+		Active:      active,
+		CategoryIDs: req.CategoryIDs,
+		TagIDs:      req.TagIDs,
 	})
 	if err != nil {
 		h.handleContentError(w, err, "Webhook not found.")
@@ -124,20 +128,24 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 // updateWebhook (PATCH /webhooks/{id}, owner only) applies a partial update.
 func (h *Handler) updateWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name   *string   `json:"name"`
-		URL    *string   `json:"url"`
-		Events *[]string `json:"events"`
-		Active *bool     `json:"active"`
+		Name        *string   `json:"name"`
+		URL         *string   `json:"url"`
+		Events      *[]string `json:"events"`
+		Active      *bool     `json:"active"`
+		CategoryIDs *[]string `json:"category_ids"`
+		TagIDs      *[]string `json:"tag_ids"`
 	}
 	if !h.decode(w, r, &req) {
 		return
 	}
 
 	wh, err := h.webhook.Update(r.Context(), r.PathValue("id"), webhook.UpdatePatch{
-		Name:   req.Name,
-		URL:    req.URL,
-		Events: req.Events,
-		Active: req.Active,
+		Name:        req.Name,
+		URL:         req.URL,
+		Events:      req.Events,
+		Active:      req.Active,
+		CategoryIDs: req.CategoryIDs,
+		TagIDs:      req.TagIDs,
 	})
 	if err != nil {
 		h.handleContentError(w, err, "Webhook not found.")

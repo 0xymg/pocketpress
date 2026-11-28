@@ -1,16 +1,39 @@
-# PocketPress — local/self-hosted deployment.
-#
-#   docker compose up --build
-#
-# Serves the admin app and (in later phases) the API on http://localhost:8090.
-# Data lives in the named volume so it survives container recreation.
+# PocketPress. See README.md for production and local setup.
 
 services:
   pocketpress:
     build: .
     image: pocketpress/pocketpress
+    environment:
+      PP_ENV: "${PP_ENV:-production}"
+      PP_APP_SECRET: "${PP_APP_SECRET:-}"
+      PP_ENCRYPTION_KEY: "${PP_ENCRYPTION_KEY:-}"
+      PP_PUBLIC_URL: "${PP_PUBLIC_URL:-}"
+      PP_POSTGRES_URL: "${PP_POSTGRES_URL:-}"
+      PP_MYSQL_DSN: "${PP_MYSQL_DSN:-}"
+      PP_SETUP_TOKEN: "${PP_SETUP_TOKEN:-}"
+      PP_SMTP_ADDR: "${PP_SMTP_ADDR:-}"
+      PP_SMTP_FROM: "${PP_SMTP_FROM:-}"
+      PP_SMTP_TLS: "${PP_SMTP_TLS:-}"
+      PP_SMTP_USERNAME: "${PP_SMTP_USERNAME:-}"
+      PP_SMTP_PASSWORD: "${PP_SMTP_PASSWORD:-}"
+      PP_TURNSTILE_SITE_KEY: "${PP_TURNSTILE_SITE_KEY:-}"
+      PP_TURNSTILE_SECRET_KEY: "${PP_TURNSTILE_SECRET_KEY:-}"
+      PP_HCAPTCHA_SITE_KEY: "${PP_HCAPTCHA_SITE_KEY:-}"
+      PP_HCAPTCHA_SECRET_KEY: "${PP_HCAPTCHA_SECRET_KEY:-}"
+      PP_TRUSTED_PROXIES: "${PP_TRUSTED_PROXIES:-}"
+      PP_CORS_ORIGINS: "${PP_CORS_ORIGINS:-}"
+      PP_MAX_UPLOAD_MB: "${PP_MAX_UPLOAD_MB:-10}"
+      PP_LOG_LEVEL: "${PP_LOG_LEVEL:-info}"
+      PP_STORAGE_DRIVER: "${PP_STORAGE_DRIVER:-local}"
+      PP_S3_ENDPOINT: "${PP_S3_ENDPOINT:-}"
+      PP_S3_REGION: "${PP_S3_REGION:-}"
+      PP_S3_BUCKET: "${PP_S3_BUCKET:-}"
+      PP_S3_ACCESS_KEY: "${PP_S3_ACCESS_KEY:-}"
+      PP_S3_SECRET_KEY: "${PP_S3_SECRET_KEY:-}"
+      PP_S3_FORCE_PATH_STYLE: "${PP_S3_FORCE_PATH_STYLE:-false}"
     ports:
-      - "8090:8090"
+      - "127.0.0.1:${PP_HOST_PORT:-8090}:8090"
     volumes:
       - pocketpress_data:/app/data
     restart: unless-stopped

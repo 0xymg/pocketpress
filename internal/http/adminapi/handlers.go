@@ -3,6 +3,7 @@ package adminapi
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/pocketpress/pocketpress/internal/auth"
@@ -19,7 +20,39 @@ func (h *Handler) setupStatus(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, err)
 		return
 	}
-	middleware.WriteJSON(w, http.StatusOK, map[string]bool{"initialized": initialized})
+	result := struct {
+		Initialized bool                  `json:"initialized"`
+		Branding    *brandingDTO          `json:"branding,omitempty"`
+		Storage     *setupDriverOptions   `json:"storage,omitempty"`
+		Database    *auth.DatabaseOptions `json:"database,omitempty"`
+	}{Initialized: initialized}
+	if initialized {
+		branding, err := store.GetAdminBranding(r.Context(), h.db)
+		if err != nil {
+			h.serverError(w, err)
+			return
+		}
+		result.Branding = new(toBrandingDTO(branding))
+	} else {
+		preferred, supported := h.media.SetupStorageOptions()
+		result.Storage = &setupDriverOptions{DefaultDriver: preferred, Drivers: supported}
+		result.Database = new(h.setupDatabaseOptions())
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	middleware.WriteJSON(w, http.StatusOK, result)
+}
+
+type setupDriverOptions struct {
+	DefaultDriver string   `json:"default_driver"`
+	Drivers       []string `json:"drivers"`
+}
+
+func (h *Handler) setupDatabaseOptions() auth.DatabaseOptions {
+	if h.setupDatabase != nil {
+		return h.setupDatabase.Options()
+	}
+	engine := store.Dialect(h.db)
+	return auth.DatabaseOptions{DefaultDriver: engine, Drivers: []string{engine}}
 }
 
 // setup (POST /setup, public) performs first-run setup and signs the new
@@ -27,18 +60,33 @@ func (h *Handler) setupStatus(w http.ResponseWriter, r *http.Request) {
 // "already_initialized".
 func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SiteName   string `json:"site_name"`
-		SiteURL    string `json:"site_url"`
-		OwnerName  string `json:"owner_name"`
-		OwnerEmail string `json:"owner_email"`
-		Password   string `json:"password"`
-		Timezone   string `json:"timezone"`
+		SiteName           string `json:"site_name"`
+		SiteURL            string `json:"site_url"`
+		OwnerName          string `json:"owner_name"`
+		OwnerEmail         string `json:"owner_email"`
+		Password           string `json:"password"`
+		Timezone           string `json:"timezone"`
+		DatabaseDriver     string `json:"database_driver"`
+		DatabaseConnection string `json:"database_connection"`
+		DatabaseSetupToken string `json:"database_setup_token"`
+		StorageDriver      string `json:"storage_driver"`
 	}
 	if !h.decode(w, r, &req) {
 		return
 	}
 
 	fields := map[string]string{}
+	if req.DatabaseDriver != "" {
+		if !slices.Contains(h.setupDatabaseOptions().Drivers, req.DatabaseDriver) {
+			fields["database_driver"] = "This database connection is not configured on the server."
+		}
+	}
+	if req.StorageDriver != "" {
+		_, available := h.media.SetupStorageOptions()
+		if !slices.Contains(available, req.StorageDriver) {
+			fields["storage_driver"] = "This storage driver is not configured on the server."
+		}
+	}
 	if strings.TrimSpace(req.SiteName) == "" {
 		fields["site_name"] = "Site name is required."
 	}
@@ -74,14 +122,29 @@ func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, token, err := h.svc.Setup(r.Context(), auth.SetupInput{
-		SiteName:   req.SiteName,
-		SiteURL:    req.SiteURL,
-		OwnerName:  req.OwnerName,
-		OwnerEmail: req.OwnerEmail,
-		Password:   req.Password,
-		Timezone:   req.Timezone,
-	})
+	in := auth.SetupInput{
+		SiteName:      req.SiteName,
+		SiteURL:       req.SiteURL,
+		OwnerName:     req.OwnerName,
+		OwnerEmail:    req.OwnerEmail,
+		Password:      req.Password,
+		Timezone:      req.Timezone,
+		StorageDriver: req.StorageDriver,
+	}
+	var user store.User
+	var token string
+	var err error
+	if h.setupDatabase != nil {
+		user, token, err = h.setupDatabase.Initialize(r.Context(), auth.SetupConnection{
+			Driver: req.DatabaseDriver, Address: req.DatabaseConnection, Token: req.DatabaseSetupToken,
+		}, in)
+	} else {
+		user, token, err = h.svc.Setup(r.Context(), in)
+	}
+	if connection, ok := errors.AsType[*auth.SetupDatabaseError](err); ok {
+		h.validationError(w, map[string]string{connection.Field: connection.Message})
+		return
+	}
 	if errors.Is(err, auth.ErrAlreadyInitialized) {
 		middleware.WriteError(w, http.StatusForbidden, "already_initialized", "PocketPress has already been set up.")
 		return

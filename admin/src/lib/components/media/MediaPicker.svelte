@@ -40,13 +40,13 @@
 	>
 		<button
 			type="button"
-			class="fixed inset-0 bg-stone-900/50"
+			class="fixed inset-0 bg-[var(--theme-overlay)]"
 			aria-label="Close media picker"
 			onclick={handleCancel}
 		></button>
 
 		<div
-			class="relative flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg bg-white shadow-xl"
+			class="relative flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg bg-card shadow-xl"
 		>
 			<div class="flex items-center justify-between border-b border-stone-200 px-4 py-3">
 				<h2 class="text-sm font-medium text-stone-700">Select media</h2>

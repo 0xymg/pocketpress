@@ -47,6 +47,7 @@ function routedFetch(overrides: {
 	return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		const method = (init?.method ?? 'GET').toUpperCase();
+		if (method === 'GET' && url.endsWith('/media-folders')) return jsonResponse(200, true, { folders: [] });
 		if (method === 'GET' && url.includes('/api/admin/v1/media')) {
 			const list = overrides.list ?? (() => jsonResponse(200, true, defaultMediaResponse()));
 			return list(url);
