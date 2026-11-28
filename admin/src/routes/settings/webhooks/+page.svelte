@@ -12,12 +12,15 @@
 	 * dismisses the reveal panel. It is never merged into the `webhooks` list.
 	 */
 	import { onDestroy } from 'svelte';
+	import Icon from '$lib/components/ui/icon/Icon.svelte';
+	import Checkbox from '$lib/components/ui/checkbox/checkbox.svelte';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
 	import { Label } from '$lib/components/ui/label/index.js';
 	import WebhookDeliveries from '$lib/components/webhooks/WebhookDeliveries.svelte';
+	import WebhookFilters from '$lib/components/webhooks/WebhookFilters.svelte';
 	import { auth } from '$lib/auth.svelte';
 	import {
 		ApiError,
@@ -32,8 +35,7 @@
 		type Category,
 		type Tag,
 		type Webhook,
-		type WebhookEvent,
-		type WebhookFilters
+		type WebhookEvent
 	} from '$lib/api';
 
 	type LoadState = 'pending' | 'success' | 'error';
@@ -60,16 +62,21 @@
 			value: 'post.deleted',
 			label: 'Post deleted',
 			description: 'A post is deleted.'
-		}
+		},
+		{ value: 'page.published', label: 'Page published', description: 'A page is published, including via a schedule.' },
+		{ value: 'page.updated', label: 'Page updated', description: 'A published page is edited.' },
+		{ value: 'page.unpublished', label: 'Page unpublished', description: 'A page is taken offline.' },
+		{ value: 'page.deleted', label: 'Page deleted', description: 'A published page is deleted.' }
 	];
 
-	const emptyFilters = (): WebhookFilters => ({ category_ids: [], tag_ids: [] });
-
 	let webhooks = $state<Webhook[]>([]);
-	let categories = $state<Category[]>([]);
-	let tags = $state<Tag[]>([]);
 	let loadState = $state<LoadState>('pending');
 	let loadError = $state('');
+	let taxonomyState = $state<LoadState>('pending');
+	let categories = $state<Category[]>([]);
+	let tags = $state<Tag[]>([]);
+	const categoryNames = $derived(new Map(categories.map((category) => [category.id, category.name])));
+	const tagNames = $derived(new Map(tags.map((tag) => [tag.id, tag.name])));
 
 	// --- create form ---
 	let newName = $state('');
@@ -124,14 +131,8 @@
 	async function loadWebhooks() {
 		loadState = 'pending';
 		try {
-			const [{ webhooks: fetched }, cats, tagList] = await Promise.all([
-				listWebhooks(),
-				listCategories(),
-				listTags()
-			]);
+			const { webhooks: fetched } = await listWebhooks();
 			webhooks = fetched;
-			categories = cats.categories;
-			tags = tagList.tags;
 			loadState = 'success';
 		} catch (err) {
 			loadError = err instanceof Error ? err.message : 'Unable to load webhooks.';
@@ -139,8 +140,23 @@
 		}
 	}
 
+	async function loadTaxonomy() {
+		taxonomyState = 'pending';
+		try {
+			const [categoryResult, tagResult] = await Promise.all([listCategories(), listTags()]);
+			categories = categoryResult.categories;
+			tags = tagResult.tags;
+			taxonomyState = 'success';
+		} catch {
+			taxonomyState = 'error';
+		}
+	}
+
 	$effect(() => {
-		if (isOwner) loadWebhooks();
+		if (isOwner) {
+			loadWebhooks();
+			loadTaxonomy();
+		}
 	});
 
 	function toggleNewEvent(value: WebhookEvent, checked: boolean) {
@@ -149,26 +165,6 @@
 
 	function toggleEditEvent(value: WebhookEvent, checked: boolean) {
 		editEvents = checked ? [...editEvents, value] : editEvents.filter((e) => e !== value);
-	}
-
-	function toggleId(list: string[], id: string, checked: boolean): string[] {
-		return checked ? [...list, id] : list.filter((x) => x !== id);
-	}
-
-	function categoryLabel(id: string): string {
-		return categories.find((c) => c.id === id)?.name ?? id;
-	}
-
-	function tagLabel(id: string): string {
-		return tags.find((t) => t.id === id)?.name ?? id;
-	}
-
-	function filtersSummary(filters: WebhookFilters | undefined): string[] {
-		const f = filters ?? emptyFilters();
-		const parts: string[] = [];
-		for (const id of f.category_ids) parts.push(`cat:${categoryLabel(id)}`);
-		for (const id of f.tag_ids) parts.push(`tag:${tagLabel(id)}`);
-		return parts;
 	}
 
 	async function handleCreate(event: SubmitEvent) {
@@ -181,7 +177,8 @@
 				name: newName,
 				url: newUrl,
 				events: newEvents,
-				filters: { category_ids: newCategoryIds, tag_ids: newTagIds },
+				category_ids: newCategoryIds,
+				tag_ids: newTagIds,
 				active: newActive
 			});
 			webhooks = [...webhooks, webhook];
@@ -207,8 +204,8 @@
 		editName = webhook.name;
 		editUrl = webhook.url;
 		editEvents = [...webhook.events];
-		editCategoryIds = [...(webhook.filters?.category_ids ?? [])];
-		editTagIds = [...(webhook.filters?.tag_ids ?? [])];
+		editCategoryIds = [...webhook.category_ids];
+		editTagIds = [...webhook.tag_ids];
 		editActive = webhook.active;
 		editFieldErrors = {};
 		rowError = { ...rowError, [webhook.id]: '' };
@@ -229,7 +226,8 @@
 				name: editName,
 				url: editUrl,
 				events: editEvents,
-				filters: { category_ids: editCategoryIds, tag_ids: editTagIds },
+				category_ids: editCategoryIds,
+				tag_ids: editTagIds,
 				active: editActive
 			});
 			webhooks = webhooks.map((w) => (w.id === id ? webhook : w));
@@ -330,9 +328,12 @@
 	}
 </script>
 
-<header class="mb-8 pt-2">
-	<h1 class="text-[32px] font-medium leading-9 text-stone-900">Webhooks</h1>
-	<p class="mt-2 text-[13px] text-stone-500">Notify your product when posts change.</p>
+<header class="mb-6 flex max-w-5xl flex-wrap items-center justify-between gap-3 pt-2 compact:mb-4">
+	<div>
+		<h1 class="pp-page-title">Webhooks</h1>
+		<p class="mt-1.5 text-[13px] leading-5 text-muted-foreground">Notify your frontend or integrations when published posts and pages change.</p>
+	</div>
+	{#if isOwner}<Button href="#create-webhook" variant="primary"><Icon name="plus" /> Add webhook</Button>{/if}
 </header>
 
 {#if !isOwner}
@@ -342,20 +343,26 @@
 				</Card.Content>
 			</Card.Root>
 		{:else}
+			{#if taxonomyState === 'error'}
+				<div class="flex items-center gap-3 text-sm text-stone-600" role="status">
+					<span>Unable to load categories and tags.</span>
+					<Button type="button" size="sm" variant="outline" onclick={loadTaxonomy}>Retry</Button>
+				</div>
+			{/if}
 			{#if secretPanel}
-				<Card.Root class="mt-8 border-amber-300 bg-amber-50">
-					<Card.Header>
-						<Card.Title class="text-sm font-medium text-amber-900">
+				<Card.Root class="mt-4 max-w-5xl border-primary/30">
+					<Card.Header class="border-b border-border px-4 py-3">
+						<Card.Title class="text-sm font-medium text-foreground">
 							{secretPanel.mode === 'created' ? 'Webhook secret' : 'New webhook secret'} — {secretPanel.webhookName}
 						</Card.Title>
 					</Card.Header>
-					<Card.Content class="space-y-3">
-						<p class="text-sm font-semibold text-amber-900">
+					<Card.Content class="space-y-3 p-4">
+						<p class="text-sm font-medium text-foreground">
 							This secret is shown only once — store it now. It will not be shown again.
 						</p>
 						<div class="flex items-center gap-2">
 							<code
-								class="flex-1 overflow-x-auto rounded-md border border-amber-300 bg-white px-3 py-2 font-mono text-sm text-stone-900"
+								class="flex-1 overflow-x-auto rounded-md border border-border bg-card px-3 py-2 font-mono text-sm text-stone-900"
 							>
 								{secretPanel.secret}
 							</code>
@@ -370,7 +377,7 @@
 				</Card.Root>
 			{/if}
 
-			<div class="mt-8 space-y-4">
+			<div class="max-w-5xl space-y-3">
 				{#if loadState === 'pending'}
 					<Card.Root>
 						<Card.Content class="py-10 text-center text-sm text-stone-400">
@@ -390,7 +397,7 @@
 				{:else}
 					{#each webhooks as webhook (webhook.id)}
 						<Card.Root>
-							<Card.Content class="space-y-3 pt-6">
+							<Card.Content class="space-y-3 p-4">
 								{#if editingId === webhook.id}
 									<div class="space-y-3">
 										<div class="grid gap-3 sm:grid-cols-2">
@@ -424,13 +431,10 @@
 											<div class="grid gap-2 sm:grid-cols-2">
 												{#each EVENT_OPTIONS as opt (opt.value)}
 													<div class="flex items-start gap-2 rounded-md border border-stone-200 p-2">
-														<input
+														<Checkbox
 															id="edit-event-{webhook.id}-{opt.value}"
-															type="checkbox"
-															class="mt-0.5"
 															checked={editEvents.includes(opt.value)}
-															onchange={(event) =>
-																toggleEditEvent(opt.value, event.currentTarget.checked)}
+															onCheckedChange={(checked) => toggleEditEvent(opt.value, checked)}
 														/>
 														<div>
 															<Label for="edit-event-{webhook.id}-{opt.value}" class="block">
@@ -446,67 +450,12 @@
 											{/if}
 										</div>
 
-										<div class="space-y-1.5">
-											<span class="text-sm font-medium text-stone-700">Filters</span>
-											<p class="text-xs text-stone-500">
-												Optional. Leave empty to match every post. Within a list any match
-												fires; category and tag lists both must match when set.
-											</p>
-											{#if categories.length > 0}
-												<span class="block text-xs font-medium text-stone-600">Categories</span>
-												<div class="flex flex-wrap gap-2">
-													{#each categories as cat (cat.id)}
-														<label class="flex items-center gap-1.5 text-sm text-stone-700">
-															<input
-																type="checkbox"
-																checked={editCategoryIds.includes(cat.id)}
-																onchange={(event) =>
-																	(editCategoryIds = toggleId(
-																		editCategoryIds,
-																		cat.id,
-																		event.currentTarget.checked
-																	))}
-															/>
-															{cat.name}
-														</label>
-													{/each}
-												</div>
-											{/if}
-											{#if editFieldErrors.category_ids}
-												<p class="text-xs text-destructive">{editFieldErrors.category_ids}</p>
-											{/if}
-											{#if tags.length > 0}
-												<span class="mt-2 block text-xs font-medium text-stone-600">Tags</span>
-												<div class="flex flex-wrap gap-2">
-													{#each tags as tag (tag.id)}
-														<label class="flex items-center gap-1.5 text-sm text-stone-700">
-															<input
-																type="checkbox"
-																checked={editTagIds.includes(tag.id)}
-																onchange={(event) =>
-																	(editTagIds = toggleId(
-																		editTagIds,
-																		tag.id,
-																		event.currentTarget.checked
-																	))}
-															/>
-															{tag.name}
-														</label>
-													{/each}
-												</div>
-											{/if}
-											{#if editFieldErrors.tag_ids}
-												<p class="text-xs text-destructive">{editFieldErrors.tag_ids}</p>
-											{/if}
-											{#if categories.length === 0 && tags.length === 0}
-												<p class="text-xs text-stone-400">
-													Add categories or tags first to filter by them.
-												</p>
-											{/if}
-										</div>
+										{#if taxonomyState === 'success'}
+											<WebhookFilters {categories} {tags} bind:categoryIds={editCategoryIds} bind:tagIds={editTagIds} errors={editFieldErrors} disabled={rowBusy[webhook.id]} />
+										{/if}
 
 										<label class="flex items-center gap-2 text-sm text-stone-700">
-											<input type="checkbox" bind:checked={editActive} />
+											<Checkbox bind:checked={editActive} />
 											Active
 										</label>
 
@@ -537,21 +486,28 @@
 										<div class="min-w-0">
 											<div class="flex flex-wrap items-center gap-2">
 												<p class="font-medium text-stone-900">{webhook.name}</p>
-												<Badge variant={webhook.active ? 'default' : 'secondary'}>
+												<Badge variant={webhook.active ? 'outline' : 'secondary'}>
 													{webhook.active ? 'Active' : 'Paused'}
 												</Badge>
 											</div>
-											<p class="mt-0.5 truncate text-xs text-stone-500">{webhook.url}</p>
+											<p class="mt-1 break-all font-mono text-xs text-muted-foreground">{webhook.url}</p>
 											<div class="mt-2 flex flex-wrap gap-1.5">
 												{#each webhook.events as evt (evt)}
 													<Badge variant="outline">{evt}</Badge>
 												{/each}
-												{#each filtersSummary(webhook.filters) as part (part)}
-													<Badge variant="secondary">{part}</Badge>
-												{/each}
 											</div>
+											{#if webhook.category_ids.length || webhook.tag_ids.length}
+												<div class="mt-2 flex flex-wrap gap-1.5">
+													{#each webhook.category_ids as id (id)}
+														<Badge variant="secondary">Category: {categoryNames.get(id) ?? (taxonomyState === 'success' ? 'Deleted category' : id)}</Badge>
+													{/each}
+													{#each webhook.tag_ids as id (id)}
+														<Badge variant="secondary">Tag: {tagNames.get(id) ?? (taxonomyState === 'success' ? 'Deleted tag' : id)}</Badge>
+													{/each}
+												</div>
+											{/if}
 										</div>
-										<div class="flex shrink-0 flex-wrap items-center gap-2">
+										<div class="flex min-w-0 flex-wrap items-center gap-1.5">
 											<Button
 												variant="outline"
 												size="sm"
@@ -658,11 +614,11 @@
 				{/if}
 			</div>
 
-			<Card.Root class="mt-6">
-				<Card.Header>
-					<Card.Title class="text-sm font-medium text-stone-700">New webhook</Card.Title>
+			<Card.Root id="create-webhook" class="mt-5 max-w-3xl scroll-mt-16">
+				<Card.Header class="border-b border-border px-4 py-3">
+					<Card.Title class="text-[13px] font-semibold">New webhook</Card.Title>
 				</Card.Header>
-				<Card.Content>
+				<Card.Content class="p-4">
 					<form class="space-y-4" onsubmit={handleCreate} novalidate>
 						<div class="grid gap-4 sm:grid-cols-2">
 							<div class="space-y-1.5">
@@ -696,12 +652,10 @@
 							<div class="grid gap-2 sm:grid-cols-2">
 								{#each EVENT_OPTIONS as opt (opt.value)}
 									<div class="flex items-start gap-2 rounded-md border border-stone-200 p-2">
-										<input
+										<Checkbox
 											id="new-event-{opt.value}"
-											type="checkbox"
-											class="mt-0.5"
 											checked={newEvents.includes(opt.value)}
-											onchange={(event) => toggleNewEvent(opt.value, event.currentTarget.checked)}
+											onCheckedChange={(checked) => toggleNewEvent(opt.value, checked)}
 										/>
 										<div>
 											<Label for="new-event-{opt.value}" class="block">{opt.label}</Label>
@@ -715,58 +669,12 @@
 							{/if}
 						</div>
 
-						<div class="space-y-1.5">
-							<span class="text-sm font-medium text-stone-700">Filters</span>
-							<p class="text-xs text-stone-500">
-								Optional. Empty means every post. Category and tag lists AND together; ids within a
-								list OR.
-							</p>
-							{#if categories.length > 0}
-								<span class="block text-xs font-medium text-stone-600">Categories</span>
-								<div class="flex flex-wrap gap-2">
-									{#each categories as cat (cat.id)}
-										<label class="flex items-center gap-1.5 text-sm text-stone-700">
-											<input
-												type="checkbox"
-												checked={newCategoryIds.includes(cat.id)}
-												onchange={(event) =>
-													(newCategoryIds = toggleId(
-														newCategoryIds,
-														cat.id,
-														event.currentTarget.checked
-													))}
-											/>
-											{cat.name}
-										</label>
-									{/each}
-								</div>
-							{/if}
-							{#if createFieldErrors.category_ids}
-								<p class="text-xs text-destructive">{createFieldErrors.category_ids}</p>
-							{/if}
-							{#if tags.length > 0}
-								<span class="mt-2 block text-xs font-medium text-stone-600">Tags</span>
-								<div class="flex flex-wrap gap-2">
-									{#each tags as tag (tag.id)}
-										<label class="flex items-center gap-1.5 text-sm text-stone-700">
-											<input
-												type="checkbox"
-												checked={newTagIds.includes(tag.id)}
-												onchange={(event) =>
-													(newTagIds = toggleId(newTagIds, tag.id, event.currentTarget.checked))}
-											/>
-											{tag.name}
-										</label>
-									{/each}
-								</div>
-							{/if}
-							{#if createFieldErrors.tag_ids}
-								<p class="text-xs text-destructive">{createFieldErrors.tag_ids}</p>
-							{/if}
-						</div>
+						{#if taxonomyState === 'success'}
+							<WebhookFilters {categories} {tags} bind:categoryIds={newCategoryIds} bind:tagIds={newTagIds} errors={createFieldErrors} disabled={creating} />
+						{/if}
 
 						<label class="flex items-center gap-2 text-sm text-stone-700">
-							<input type="checkbox" bind:checked={newActive} />
+							<Checkbox bind:checked={newActive} />
 							Active
 						</label>
 
@@ -774,7 +682,7 @@
 							<p class="text-sm text-destructive" role="alert">{createError}</p>
 						{/if}
 
-						<Button type="submit" disabled={creating}>
+						<Button type="submit" variant="primary" disabled={creating}>
 							{creating ? 'Creating…' : 'New webhook'}
 						</Button>
 
@@ -792,7 +700,7 @@
 								</ul>
 								<p>Verify a delivery by computing:</p>
 								<pre
-									class="overflow-x-auto rounded bg-stone-900 p-2 text-[11px] text-stone-100">HMAC-SHA256(secret, timestamp + "." + raw_request_body)</pre>
+									class="overflow-x-auto rounded bg-stone-100 p-2 text-[11px] text-stone-800">HMAC-SHA256(secret, timestamp + "." + raw_request_body)</pre>
 								<p>
 									then comparing the hex-encoded result to the value after <code>sha256=</code> in
 									<code>X-PocketPress-Signature</code>, using a constant-time comparison.

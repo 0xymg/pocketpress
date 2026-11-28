@@ -5,6 +5,19 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="text-scale" content="scale" />
 		<title>PocketPress</title>
+		<script>
+			let mode;
+			try {
+				mode = localStorage.getItem('pp:admin:mode');
+				const theme = localStorage.getItem('pp:admin:theme');
+				if (theme) document.documentElement.dataset.adminTheme = theme;
+				if (localStorage.getItem('pp:admin:density') === 'compact') {
+					document.documentElement.dataset.adminDensity = 'compact';
+				}
+			} catch {}
+			document.documentElement.dataset.adminMode = mode === 'dark' ||
+				(mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">

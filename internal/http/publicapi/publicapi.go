@@ -1,6 +1,5 @@
 // Package publicapi implements PocketPress's public, unauthenticated,
-// versioned content API under /api/v1: posts, categories, tags,
-// syndication feeds (RSS/Atom), and a Sitemap XML document.
+// versioned content API under /api/v1: posts, categories and tags.
 //
 // Every route here only ever surfaces publicly-visible content — see the
 // hard visibility rule enforced by content.Service's ListPublicPosts and
@@ -21,48 +20,75 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/pocketpress/pocketpress/internal/apikey"
+	"github.com/pocketpress/pocketpress/internal/captcha"
 	"github.com/pocketpress/pocketpress/internal/content"
+	"github.com/pocketpress/pocketpress/internal/forms"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/preview"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
-
-// listCacheControl is the Cache-Control value for every endpoint except
-// the post detail endpoint (which has its own ETag-driven caching; see
-// posts.go). This covers the posts list, category/tag-scoped post lists,
-// and the categories/tags list and detail endpoints.
-const listCacheControl = "public, max-age=60"
 
 // Handler serves the public content API. It is constructed once with the
 // content service and the open database handle (needed directly for the
 // settings-driven public_api_enabled gate, which has no other home in the
 // content service).
 type Handler struct {
-	content *content.Service
-	keys    *apikey.Service
-	db      *sql.DB
-	preview *preview.Tokenizer
-	logger  *slog.Logger
+	keys           *apikey.Service
+	captcha        *captcha.Verifier
+	captchaOrigins []string
+	formBase       string
+	forms          *forms.Service
+	formAttempts   *middleware.RateLimiter
+	trustedProxies []*net.IPNet
+	content        *content.Service
+	db             *sql.DB
+	preview        *preview.Tokenizer
+	logger         *slog.Logger
 }
 
 // New builds a public API Handler. previewTokens verifies the tokens the
-// preview endpoint requires. keys authorizes Bearer API keys for private
-// content access when public_api_enabled is false (and for preview:read).
-func New(contentSvc *content.Service, keySvc *apikey.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger) *Handler {
+// preview endpoint requires.
+func New(contentSvc *content.Service, formSvc *forms.Service, db *sql.DB, previewTokens *preview.Tokenizer, logger *slog.Logger, trustedProxies []*net.IPNet, publicURL string) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Handler{content: contentSvc, keys: keySvc, db: db, preview: previewTokens, logger: logger}
+	return &Handler{formBase: formBase(publicURL), forms: formSvc, formAttempts: middleware.NewRateLimiter(10, time.Minute), trustedProxies: trustedProxies, content: contentSvc, db: db, preview: previewTokens, logger: logger}
 }
+
+func (h *Handler) SetAPIKeys(service *apikey.Service) { h.keys = service }
 
 // Register wires every public API route onto mux, each behind the
 // public_api_enabled gate (see gate below).
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.Handle("GET /api/v1/posts", h.gate(h.listPosts))
-	mux.Handle("GET /api/v1/posts/{slug}", h.gate(h.getPost))
+	mux.Handle("GET /api/v1/forms/{slug}", h.gate(h.publicForm))
+	mux.Handle("POST /api/v1/forms/{slug}/submissions", h.gate(h.submitForm))
+	for _, collection := range []struct{ path, kind, redirects string }{
+		{"/api/v1/posts", store.PostKindPost, "/api/v1/redirects/posts/{slug}"},
+		{"/api/v1/pages", store.PostKindPage, "/api/v1/redirects/pages/{slug}"},
+	} {
+		mux.Handle("GET "+collection.redirects, h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.slugRedirect(w, r, collection.kind)
+		}))
+		mux.Handle("GET "+collection.path, h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.listPosts(w, r, collection.kind)
+		}))
+		mux.Handle("GET "+collection.path+"/{slug}", h.gate(func(w http.ResponseWriter, r *http.Request) {
+			h.getPost(w, r, collection.kind)
+		}))
+	}
+	mux.Handle("GET /api/v1/authors", h.gate(h.listAuthors))
+	mux.Handle("GET /api/v1/authors/{slug}", h.gate(h.getAuthor))
+	mux.Handle("GET /api/v1/authors/{slug}/posts", h.gate(h.authorPosts))
+	mux.Handle("GET /api/v1/feed.rss", h.gate(h.feedRSS))
+	mux.Handle("GET /api/v1/feed.atom", h.gate(h.feedAtom))
+	mux.Handle("GET /api/v1/feed.xml", h.gate(h.rssFeed))
+	mux.Handle("GET /api/v1/atom.xml", h.gate(h.atomFeed))
+	mux.Handle("GET /api/v1/sitemap.xml", h.gate(h.sitemap))
 
 	mux.Handle("GET /api/v1/categories", h.gate(h.listCategories))
 	mux.Handle("GET /api/v1/categories/{slug}", h.gate(h.getCategory))
@@ -72,23 +98,16 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/tags/{slug}", h.gate(h.getTag))
 	mux.Handle("GET /api/v1/tags/{slug}/posts", h.gate(h.tagPosts))
 
-	mux.Handle("GET /api/v1/authors", h.gate(h.listAuthors))
-	mux.Handle("GET /api/v1/authors/{slug}", h.gate(h.getAuthor))
-	mux.Handle("GET /api/v1/authors/{slug}/posts", h.gate(h.authorPosts))
-
-	// Syndication feeds (v0.2): newest published posts as RSS 2.0 / Atom 1.0.
-	mux.Handle("GET /api/v1/feed.rss", h.gate(h.feedRSS))
-	mux.Handle("GET /api/v1/feed.atom", h.gate(h.feedAtom))
-
-	// Sitemap (v0.2): all publicly-visible post permalinks as Sitemap 0.9 XML.
-	mux.Handle("GET /api/v1/sitemap.xml", h.gate(h.sitemap))
-
 	// The preview endpoint is deliberately NOT behind the public_api_enabled
-	// gate: it is an authorized flow (a valid, post-scoped preview token, or
-	// a Bearer API key with preview:read), so it must keep working for a
-	// product frontend previewing drafts even when the public content API
-	// is switched off.
-	mux.HandleFunc("GET /api/v1/preview/posts/{slug}", h.previewPost)
+	// gate: it is an authorized flow (a valid, post-scoped preview token is
+	// required), so it must keep working for a product frontend previewing
+	// drafts even when the public content API is switched off.
+	mux.HandleFunc("GET /api/v1/preview/posts/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		h.previewPost(w, r, false)
+	})
+	mux.HandleFunc("GET /api/v1/preview/pages/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		h.previewPost(w, r, true)
+	})
 }
 
 // gate wraps next so every /api/v1/* content route first checks
@@ -114,7 +133,7 @@ func (h *Handler) gate(next http.HandlerFunc) http.Handler {
 				}
 				r = r.WithContext(withAPIKey(r.Context(), k))
 			}
-			next.ServeHTTP(w, r)
+			next(w, r)
 			return
 		}
 
@@ -128,7 +147,7 @@ func (h *Handler) gate(next http.HandlerFunc) http.Handler {
 			return
 		}
 		ctx := withPrivateAuth(withAPIKey(r.Context(), k))
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next(w, r.WithContext(ctx))
 	})
 }
 
@@ -176,7 +195,6 @@ func SettingsCORSOrigins(db *sql.DB) middleware.AllowedOriginsFunc {
 
 // writeData writes {"data": v} with the given status, Cache-Control and the
 // X-Content-Type-Options: nosniff header every public API response carries.
-// Private API-key access forces Cache-Control: private, no-store.
 func (h *Handler) writeData(w http.ResponseWriter, r *http.Request, status int, cacheControl string, v any) {
 	w.Header().Set("Cache-Control", resolveCacheControl(r.Context(), cacheControl))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -211,14 +229,13 @@ func (h *Handler) tagNotFound(w http.ResponseWriter) {
 	h.writeError(w, http.StatusNotFound, "tag_not_found", "The requested tag was not found.")
 }
 
-func (h *Handler) authorNotFound(w http.ResponseWriter) {
-	h.writeError(w, http.StatusNotFound, "author_not_found", "The requested author was not found.")
-}
-
 // serverError logs the underlying error and writes a generic 500 envelope,
 // never exposing the raw error (which may reference internal storage
 // details) to the client.
 func (h *Handler) serverError(w http.ResponseWriter, err error) {
 	h.logger.Error("public api internal error", slog.String("error", err.Error()))
 	h.writeError(w, http.StatusInternalServerError, "internal_error", "An internal error occurred.")
+}
+func (h *Handler) authorNotFound(w http.ResponseWriter) {
+	h.writeError(w, http.StatusNotFound, "author_not_found", "The requested author was not found.")
 }

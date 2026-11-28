@@ -1,119 +1,90 @@
 <script lang="ts">
-	/**
-	 * Authenticated app chrome: a persistent Payload-style left sidebar plus the
-	 * scrolling content region. Rendered once by the root layout for every
-	 * signed-in app route (login/setup/splash bypass it).
-	 *
-	 * The sidebar is instantiated twice — a sticky desktop rail (`hidden
-	 * lg:flex`) and a slide-in mobile drawer (`lg:hidden`) — so that at any given
-	 * viewport exactly one copy is in the accessibility tree. That keeps
-	 * getByRole('link', … ) unambiguous for the e2e golden path.
-	 *
-	 * The post editor (/posts/new, /posts/{id}) owns its own full-bleed layout,
-	 * so it is rendered without the centered content wrapper the other pages get.
-	 */
-	import type { Snippet } from 'svelte';
+	import { tick, type Snippet } from 'svelte';
 	import Sidebar from './Sidebar.svelte';
-	import { breadcrumbFromPath, isEditorPath } from '$lib/nav';
+	import AdminLogo from './AdminLogo.svelte';
+	import Icon from '$lib/components/ui/icon/Icon.svelte';
+	import AccountMenu from './AccountMenu.svelte';
+	import { Button } from '$lib/components/ui/button/index.js';
 	import { auth } from '$lib/auth.svelte';
 
 	let { pathname, children }: { pathname: string; children: Snippet } = $props();
 
 	let drawerOpen = $state(false);
-	const isEditor = $derived(isEditorPath(pathname));
-	const crumbs = $derived(breadcrumbFromPath(pathname));
-	const initial = $derived((auth.user?.name ?? '?').trim().charAt(0).toUpperCase());
+	let navigationButton: HTMLButtonElement;
+	let drawer: HTMLElement;
+	const createLinks = {
+		forms: { href: '/forms/new', label: 'Create a form' },
+		pages: { href: '/pages/new', label: 'Create a page' },
+		posts: { href: '/posts/new', label: 'Create a post' }
+	};
+	const section = $derived(pathname.split('/')[1]);
+	const createLink = $derived(createLinks[section === 'forms' || section === 'pages' ? section : 'posts']);
 
-	function openDrawer() {
-		drawerOpen = true;
-	}
-	// Nav links inside the drawer close it via onNavigate; the backdrop closes it
-	// too. That covers every way the route changes from the drawer.
-	function closeDrawer() {
+	function closeDrawer(restoreFocus = false) {
 		drawerOpen = false;
+		if (restoreFocus) navigationButton?.focus();
 	}
+
+	async function toggleDrawer() {
+		if (drawerOpen) {
+			closeDrawer(true);
+			return;
+		}
+		drawerOpen = true;
+		await tick();
+		(drawer.querySelector<HTMLAnchorElement>('a[aria-current="page"]') ?? drawer.querySelector('a'))?.focus();
+	}
+
 </script>
 
-<div class="flex min-h-screen bg-[var(--theme-bg)] text-[var(--theme-text)]">
-	<!-- Desktop rail -->
-	<aside
-		class="sticky top-0 hidden h-screen w-[var(--nav-width)] shrink-0 border-r border-stone-100 bg-[var(--theme-bg)] lg:flex"
-	>
-		<Sidebar {pathname} />
-	</aside>
+<svelte:window onkeydown={(event) => { if (event.key === 'Escape' && drawerOpen) closeDrawer(true); }} />
 
-	<!-- Content column -->
-	<div class="flex min-w-0 flex-1 flex-col">
-		<!-- Mobile top bar -->
-		<header
-			class="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-stone-100 bg-[var(--theme-bg)] px-4 lg:hidden"
-		>
-			<a href="/" class="flex items-center gap-2 text-stone-900 no-underline">
-				<span class="h-3.5 w-3.5 rounded-[3px] bg-stone-900" aria-hidden="true"></span>
-				<span class="text-sm font-semibold tracking-tight">PocketPress</span>
-			</a>
+<div class="min-h-dvh bg-chrome text-foreground">
+	<header class="sticky top-0 z-40 flex h-[var(--app-header-height)] items-center justify-between gap-2 border-b border-border bg-chrome px-3 sm:gap-4 sm:px-4 md:border-b-0 md:pr-[var(--workspace-inset)]">
+		<div class="flex min-w-0 items-center gap-1.5">
 			<button
+				bind:this={navigationButton}
 				type="button"
 				aria-label="Open navigation"
 				aria-expanded={drawerOpen}
-				class="flex h-9 w-9 items-center justify-center rounded-[3px] text-stone-700 hover:bg-stone-50"
-				onclick={openDrawer}
+				aria-controls="admin-drawer"
+				class="grid size-8 shrink-0 place-items-center rounded-md text-stone-700 hover:bg-accent hover:text-primary md:hidden"
+				onclick={toggleDrawer}
 			>
-				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-					<path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-				</svg>
+				<Icon name="menu" class="size-5" />
 			</button>
-		</header>
 
-		<!-- Desktop app header: breadcrumb (step-nav) + account avatar -->
-		{#if !isEditor}
-			<div class="hidden h-14 shrink-0 items-center justify-between px-6 lg:flex lg:px-[60px]">
-				<nav aria-label="Breadcrumb" class="flex items-center gap-2 text-[13px] text-stone-800">
-					{#each crumbs as crumb, i (crumb.label)}
-						{#if i > 0}<span class="text-stone-300">/</span>{/if}
-						{#if crumb.href}
-							<a href={crumb.href} class="text-stone-500 no-underline hover:text-stone-900">{crumb.label}</a>
-						{:else}
-							<span>{crumb.label}</span>
-						{/if}
-					{/each}
-				</nav>
-				<span
-					class="flex h-7 w-7 items-center justify-center rounded-full bg-stone-100 text-[12px] font-medium text-stone-600"
-					aria-hidden="true"
-				>
-					{initial}
-				</span>
-			</div>
-		{/if}
+			<a href="/" class="flex min-w-0 items-center gap-2.5 rounded-md px-1.5 py-1.5 text-[14px] font-semibold tracking-tight hover:bg-control-hover" onclick={() => closeDrawer()}>
+				<AdminLogo class="h-6 max-w-14 rounded-sm sm:max-w-24" />
+				<span class="truncate">{auth.adminTitle}</span>
+			</a>
+		</div>
 
-		<main class="flex-1">
-			{#if isEditor}
-				{@render children()}
-			{:else}
-				<div class="px-6 pb-16 lg:px-[60px]">
-					{@render children()}
-				</div>
+		<div class="flex shrink-0 items-center gap-2 sm:gap-3">
+			<Button href={createLink.href} aria-label={createLink.label} title={createLink.label} size="sm" variant="outline" class="shrink-0 max-sm:px-2" onclick={() => closeDrawer()}>
+				<Icon name="plus" />
+				<span class="hidden sm:inline">New</span>
+			</Button>
+			{#if auth.user}
+				<AccountMenu user={auth.user} />
 			{/if}
+		</div>
+	</header>
+
+	<div class="flex items-start">
+		<aside class="sticky top-[var(--app-header-height)] hidden h-[calc(100dvh-var(--app-header-height))] w-[var(--nav-width)] shrink-0 md:flex">
+			<Sidebar {pathname} />
+		</aside>
+
+		<main class="min-h-[calc(100dvh-var(--app-header-height))] min-w-0 flex-1 bg-workspace px-4 pt-6 pb-12 sm:px-6 md:mr-[var(--workspace-inset)] md:mb-[var(--workspace-inset)] md:min-h-[calc(100dvh-var(--app-header-height)-var(--workspace-inset))] md:rounded-lg md:border md:border-border xl:px-9 xl:pt-8 compact:pt-4 compact:pb-8 compact:sm:px-5 compact:xl:px-7 compact:xl:pt-5">
+			{@render children()}
 		</main>
 	</div>
 
-	<!-- Mobile drawer + backdrop -->
-	<div class="lg:hidden">
-		{#if drawerOpen}
-			<button
-				type="button"
-				aria-label="Close navigation"
-				class="fixed inset-0 z-40 bg-[var(--theme-overlay)]"
-				onclick={closeDrawer}
-			></button>
-		{/if}
-		<aside
-			class={'fixed inset-y-0 left-0 z-50 flex w-[var(--nav-width)] max-w-[85vw] flex-col border-r border-stone-100 bg-[var(--theme-bg)] transition-transform duration-150 ' +
-				(drawerOpen ? 'translate-x-0' : '-translate-x-full')}
-			aria-hidden={!drawerOpen}
-		>
-			<Sidebar {pathname} onNavigate={closeDrawer} />
-		</aside>
-	</div>
+	{#if drawerOpen}
+		<button type="button" aria-label="Close navigation" class="fixed inset-0 top-[var(--app-header-height)] z-40 bg-[var(--theme-overlay)] md:hidden" onclick={() => closeDrawer(true)}></button>
+	{/if}
+	<aside bind:this={drawer} id="admin-drawer" hidden={!drawerOpen} class="fixed inset-y-0 top-[var(--app-header-height)] left-0 z-50 w-60 border-r border-border bg-chrome md:hidden">
+		{#if drawerOpen}<Sidebar {pathname} onNavigate={() => closeDrawer()} />{/if}
+	</aside>
 </div>

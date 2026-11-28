@@ -4,8 +4,21 @@ import (
 	"context"
 	"time"
 
+	"github.com/pocketpress/pocketpress/internal/discovery"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
+
+// ListPublications lists bounded public metadata without hydrating entire
+// posts. One extra row lets the sitemap reject overflow without truncation.
+func (s *Service) ListPublications(ctx context.Context, limit int, includePosts, includePages, indexableOnly bool) ([]store.Publication, error) {
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > discovery.MaxSitemapPosts+1 {
+		limit = discovery.MaxSitemapPosts + 1
+	}
+	return store.ListPublications(ctx, s.db, time.Now().UTC(), limit, includePosts, includePages, indexableOnly)
+}
 
 // PublicPostListQuery is the resolved (already clamped/normalized by the
 // handler) query for ListPublicPosts. CategoryID/TagID are resolved from
@@ -13,6 +26,7 @@ import (
 // Featured nil means "any"; AuthorID is a user id ("" = any).
 // Search is the public `q` full-text query ("" = no FTS filter).
 type PublicPostListQuery struct {
+	Kind       string
 	Page       int
 	PerPage    int
 	CategoryID string
@@ -36,7 +50,12 @@ type PublicPostListQuery struct {
 // can never surface a draft, scheduled or archived post.
 func (s *Service) ListPublicPosts(ctx context.Context, q PublicPostListQuery) (PostListResult, error) {
 	now := time.Now().UTC()
+	kind := q.Kind
+	if kind == "" {
+		kind = store.PostKindPost
+	}
 	filter := store.PostFilter{
+		Kind:            kind,
 		Status:          store.PostStatusPublished,
 		PublishedBefore: &now,
 		CategoryID:      q.CategoryID,
@@ -58,10 +77,10 @@ func (s *Service) ListPublicPosts(ctx context.Context, q PublicPostListQuery) (P
 		return PostListResult{}, err
 	}
 
-	authorCache := map[string]Author{}
+	authorCache := map[string]store.User{}
 	posts := make([]Post, 0, len(rows))
 	for _, row := range rows {
-		p, err := s.hydrate(ctx, row, authorCache)
+		p, err := hydratePost(ctx, s.db, row, authorCache)
 		if err != nil {
 			return PostListResult{}, err
 		}
@@ -82,21 +101,16 @@ func (s *Service) ListPublicPosts(ctx context.Context, q PublicPostListQuery) (P
 	}, nil
 }
 
-// GetPublicPostBySlug returns a single publicly-visible post by slug. It
-// returns store.ErrNotFound both when no post has that slug at all, and —
-// the "hard" visibility rule from the development plan's public API
-// contract — for a draft, archived, or scheduled-but-not-yet-published
-// post, so callers cannot distinguish "doesn't exist" from "not public
-// yet".
-func (s *Service) GetPublicPostBySlug(ctx context.Context, slug string) (Post, error) {
+// GetPublicContentBySlug returns a publicly visible entry of the requested kind.
+func (s *Service) GetPublicContentBySlug(ctx context.Context, slug, kind string) (Post, error) {
 	row, err := store.GetPostBySlug(ctx, s.db, slug)
 	if err != nil {
 		return Post{}, err
 	}
-	if !isPubliclyVisible(row, time.Now().UTC()) {
+	if row.Kind != kind || !isPubliclyVisible(row, time.Now().UTC()) {
 		return Post{}, store.ErrNotFound
 	}
-	return s.hydrate(ctx, row, nil)
+	return hydratePost(ctx, s.db, row, nil)
 }
 
 // isPubliclyVisible implements the public API's hard visibility rule:

@@ -2,166 +2,191 @@ package content
 
 import (
 	"context"
+	"database/sql"
 	"errors"
-	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pocketpress/pocketpress/internal/store"
 )
 
-// Frozen validation messages for draft-review transitions.
-const (
-	submitReviewNotAllowedMessage      = "Only a draft or archived post can be submitted for review."
-	submitReviewBadStateMessage        = "Post is already pending review or approved."
-	approveReviewNotPendingMessage     = "Only a post pending review can be approved."
-	requestChangesNotPendingMessage    = "Only a post pending review can receive change requests."
-	requestChangesNoteRequiredMessage  = "A note is required when requesting changes."
-	withdrawReviewNotPendingMessage    = "Only a post pending review can be withdrawn."
-	reviewRequiredBeforePublishMessage = "This post must be approved before it can be published or scheduled."
-)
+var ErrStaleReview = errors.New("the draft or its review has changed")
 
-// SubmitForReview marks a draft/archived post as pending review. Allowed
-// from review_status none or changes_requested. Clears prior review note /
-// reviewed_by / reviewed_at and stamps submitted_for_review_at.
-func (s *Service) SubmitForReview(ctx context.Context, id string) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
-	if err != nil {
-		return Post{}, err
-	}
-	switch existing.Status {
-	case store.PostStatusDraft, store.PostStatusArchived:
-	default:
-		return Post{}, &ValidationError{Fields: map[string]string{"status": submitReviewNotAllowedMessage}}
-	}
-	switch existing.ReviewStatus {
-	case store.ReviewStatusNone, store.ReviewStatusChangesRequested:
-	default:
-		return Post{}, &ValidationError{Fields: map[string]string{"review_status": submitReviewBadStateMessage}}
-	}
-
-	now := time.Now().UTC()
-	if err := store.SetPostReview(ctx, s.db, id, store.PostReviewUpdate{
-		ReviewStatus:         store.ReviewStatusPending,
-		SubmittedForReviewAt: &now,
-	}); err != nil {
-		return Post{}, err
-	}
-
-	p, err := s.loadPost(ctx, id)
-	if err != nil {
-		return Post{}, err
-	}
-	s.logger.Info("post submitted for review", slog.String("post_id", id))
-	return p, nil
+// EditorialReview identifies a single submission. Each resubmission gets its
+// own ID so an old reviewer tab cannot approve a newer version.
+type EditorialReview struct {
+	ID               string `json:"id"`
+	ContentID        string `json:"content_id"`
+	Kind             string `json:"kind"`
+	WorkingCopy      bool   `json:"working_copy"`
+	Title            string `json:"title"`
+	Status           string `json:"status"`
+	Note             string `json:"note"`
+	SubmittedBy      string `json:"submitted_by"`
+	SubmittedByAgent bool   `json:"submitted_by_agent"`
+	SubmittedAt      string `json:"submitted_at"`
 }
 
-// ApproveReview marks a pending post as approved. reviewerID is recorded
-// on the post; the review note is cleared.
-func (s *Service) ApproveReview(ctx context.Context, id, reviewerID string) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
-	if err != nil {
-		return Post{}, err
-	}
-	if existing.ReviewStatus != store.ReviewStatusPending {
-		return Post{}, &ValidationError{Fields: map[string]string{"review_status": approveReviewNotPendingMessage}}
-	}
+const reviewQuery = `SELECT r.id, r.content_id, p.kind, r.working_draft_id IS NOT NULL, r.title,
+	r.status, r.note, r.submitted_by, r.submitted_by_agent, r.submitted_at
+	FROM editorial_reviews r JOIN posts p ON p.id = r.content_id`
 
-	now := time.Now().UTC()
-	if err := store.SetPostReview(ctx, s.db, id, store.PostReviewUpdate{
-		ReviewStatus:         store.ReviewStatusApproved,
-		ReviewedBy:           reviewerID,
-		ReviewedAt:           &now,
-		SubmittedForReviewAt: existing.SubmittedForReviewAt,
-	}); err != nil {
-		return Post{}, err
-	}
-
-	p, err := s.loadPost(ctx, id)
-	if err != nil {
-		return Post{}, err
-	}
-	s.logger.Info("post review approved", slog.String("post_id", id), slog.String("reviewer_id", reviewerID))
-	return p, nil
+func scanReview(row interface{ Scan(...any) error }) (*EditorialReview, error) {
+	var r EditorialReview
+	err := row.Scan(&r.ID, &r.ContentID, &r.Kind, &r.WorkingCopy, &r.Title,
+		&r.Status, &r.Note, &r.SubmittedBy, &r.SubmittedByAgent, &r.SubmittedAt)
+	return &r, err
 }
 
-// RequestChanges marks a pending post as changes_requested with a required
-// note from the reviewer.
-func (s *Service) RequestChanges(ctx context.Context, id, reviewerID, note string) (Post, error) {
-	note = strings.TrimSpace(note)
-	if note == "" {
-		return Post{}, &ValidationError{Fields: map[string]string{"note": requestChangesNoteRequiredMessage}}
+func getReview(ctx context.Context, q store.DBTX, id string) (*EditorialReview, error) {
+	review, err := scanReview(q.QueryRowContext(ctx, reviewQuery+` WHERE r.content_id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-
-	existing, err := store.GetPostByID(ctx, s.db, id)
-	if err != nil {
-		return Post{}, err
-	}
-	if existing.ReviewStatus != store.ReviewStatusPending {
-		return Post{}, &ValidationError{Fields: map[string]string{"review_status": requestChangesNotPendingMessage}}
-	}
-
-	now := time.Now().UTC()
-	if err := store.SetPostReview(ctx, s.db, id, store.PostReviewUpdate{
-		ReviewStatus:         store.ReviewStatusChangesRequested,
-		ReviewNote:           note,
-		ReviewedBy:           reviewerID,
-		ReviewedAt:           &now,
-		SubmittedForReviewAt: existing.SubmittedForReviewAt,
-	}); err != nil {
-		return Post{}, err
-	}
-
-	p, err := s.loadPost(ctx, id)
-	if err != nil {
-		return Post{}, err
-	}
-	s.logger.Info("post review changes requested", slog.String("post_id", id), slog.String("reviewer_id", reviewerID))
-	return p, nil
+	return review, err
 }
 
-// WithdrawReview returns a pending post to review_status none, clearing
-// submission and review metadata.
-func (s *Service) WithdrawReview(ctx context.Context, id string) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
-	if err != nil {
-		return Post{}, err
+func (s *Service) GetReview(ctx context.Context, id string) (*EditorialReview, error) {
+	current, err := getReview(ctx, s.db, id)
+	if current != nil || err != nil {
+		return current, err
 	}
-	if existing.ReviewStatus != store.ReviewStatusPending {
-		return Post{}, &ValidationError{Fields: map[string]string{"review_status": withdrawReviewNotPendingMessage}}
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return nil, err
 	}
-
-	if err := store.SetPostReview(ctx, s.db, id, store.PostReviewUpdate{
-		ReviewStatus: store.ReviewStatusNone,
-	}); err != nil {
-		return Post{}, err
+	if !exists {
+		return nil, store.ErrNotFound
 	}
-
-	p, err := s.loadPost(ctx, id)
-	if err != nil {
-		return Post{}, err
-	}
-	s.logger.Info("post review withdrawn", slog.String("post_id", id))
-	return p, nil
+	return nil, nil
 }
 
-// requireReviewApproved returns a validation error when the site requires
-// review before publish/schedule and the post is not approved. Missing
-// settings (pre-setup / unit fixtures without a settings row) are treated
-// as the gate being off.
-func (s *Service) requireReviewApproved(ctx context.Context, reviewStatus string) error {
-	settings, err := store.GetSettings(ctx, s.db)
+func (s *Service) ListReviews(ctx context.Context) ([]EditorialReview, error) {
+	rows, err := s.db.QueryContext(ctx, reviewQuery+` ORDER BY (r.status = 'pending') DESC, r.submitted_at, r.id`)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []EditorialReview{}
+	for rows.Next() {
+		item, err := scanReview(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Service) SubmitReview(ctx context.Context, id, submitter string) (*EditorialReview, error) {
+	key, isAgent := AgentFromContext(ctx)
+	if isAgent {
+		submitter = key.Name
+	}
+	var result *EditorialReview
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var title, status string
+		var draftID, scheduled sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT p.status,
+			COALESCE(json_extract(d.snapshot,'$.Row.Title'), p.title), d.id, d.scheduled_for
+			FROM posts p LEFT JOIN working_drafts d ON d.post_id = p.id AND p.status = 'published' WHERE p.id = ?`, id).
+			Scan(&status, &title, &draftID, &scheduled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != store.PostStatusDraft && !(status == store.PostStatusPublished && draftID.Valid && !scheduled.Valid) {
+			return &ValidationError{Fields: map[string]string{"status": "Only a saved, unscheduled draft can be submitted for review."}}
+		}
+		current, err := getReview(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if current != nil && current.Status == "pending" {
+			result = current
 			return nil
 		}
+		reviewID, err := store.NewID()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO editorial_reviews
+			(id, content_id, working_draft_id, title, status, submitted_by, submitted_by_agent, submitted_at)
+			VALUES (?, ?, ?, ?, 'pending', ?, CASE WHEN ? THEN 1 ELSE 0 END, ?)
+			ON CONFLICT(content_id) DO UPDATE SET id = excluded.id, working_draft_id = excluded.working_draft_id,
+			title = excluded.title, status = excluded.status, submitted_by = excluded.submitted_by,
+			submitted_by_agent = excluded.submitted_by_agent, submitted_at = excluded.submitted_at, note = ''`,
+			reviewID, id, draftID, title, submitter, isAgent, time.Now().UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
+		if err := recordAgentActivity(ctx, tx, id, "submitted_for_review"); err != nil {
+			return err
+		}
+		result, err = getReview(ctx, tx, id)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) RequestReviewChanges(ctx context.Context, id, reviewID, note string) (*EditorialReview, error) {
+	note = strings.TrimSpace(note)
+	if note == "" || utf8.RuneCountInString(note) > 2000 {
+		return nil, &ValidationError{Fields: map[string]string{"note": "Describe the requested changes in 1 to 2000 characters."}}
+	}
+	var result *EditorialReview
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE editorial_reviews SET status = 'changes_requested', note = ?
+			WHERE content_id = ? AND id = ? AND status = 'pending'`, note, id, reviewID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrStaleReview
+		}
+		result, err = getReview(ctx, tx, id)
+		return err
+	})
+	return result, err
+}
+
+type reviewApprovalKey struct{}
+
+func checkReviewApproval(ctx context.Context, tx *sql.Tx, id string) error {
+	expected, ok := ctx.Value(reviewApprovalKey{}).(string)
+	if !ok {
+		return nil
+	}
+	current, err := getReview(ctx, tx, id)
+	if err != nil {
 		return err
 	}
-	if !settings.RequireReviewBeforePublish {
-		return nil
+	if current == nil || current.Status != "pending" || current.ID != expected {
+		return ErrStaleReview
 	}
-	if reviewStatus == store.ReviewStatusApproved {
-		return nil
+	return nil
+}
+
+func (s *Service) PublishReviewedDraft(ctx context.Context, id, reviewID, userID string) (Post, error) {
+	current, err := s.GetReview(ctx, id)
+	if err != nil {
+		return Post{}, err
 	}
-	return &ValidationError{Fields: map[string]string{"review_status": reviewRequiredBeforePublishMessage}}
+	if current == nil || current.ID != reviewID || current.Status != "pending" {
+		return Post{}, ErrStaleReview
+	}
+	// Recheck in the publishing transaction to guard edits, discard and
+	// resubmission between this dispatch and the actual state change.
+	ctx = context.WithValue(ctx, reviewApprovalKey{}, reviewID)
+	if current.WorkingCopy {
+		return s.PublishWorkingDraft(ctx, id, userID)
+	}
+	return s.PublishPost(ctx, id)
 }

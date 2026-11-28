@@ -5,19 +5,25 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/pocketpress/pocketpress/internal/content"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
 
-// Event names. The first four are subscribable (a webhook's events list); the
-// test event is delivered on demand regardless of any subscription.
+// Post and page events are subscribable. The test event is delivered on demand
+// regardless of any subscription.
 const (
 	EventPostPublished   = "post.published"
 	EventPostUpdated     = "post.updated"
 	EventPostUnpublished = "post.unpublished"
 	EventPostDeleted     = "post.deleted"
+	EventPagePublished   = "page.published"
+	EventPageUpdated     = "page.updated"
+	EventPageUnpublished = "page.unpublished"
+	EventPageDeleted     = "page.deleted"
 	EventTest            = "webhook.test"
 )
 
@@ -30,6 +36,10 @@ var SubscribableEvents = []string{
 	EventPostUpdated,
 	EventPostUnpublished,
 	EventPostDeleted,
+	EventPagePublished,
+	EventPageUpdated,
+	EventPageUnpublished,
+	EventPageDeleted,
 }
 
 // IsSubscribableEvent reports whether event is one a webhook may subscribe to.
@@ -67,21 +77,21 @@ func NewDispatcher(db *sql.DB, logger *slog.Logger) *Dispatcher {
 var _ content.Events = (*Dispatcher)(nil)
 
 func (d *Dispatcher) PostPublished(ctx context.Context, p *content.Post) {
-	d.dispatchPost(ctx, EventPostPublished, p)
+	d.dispatchPost(ctx, EventPostPublished, p, nil)
 }
 
 func (d *Dispatcher) PostUnpublished(ctx context.Context, p *content.Post) {
-	d.dispatchPost(ctx, EventPostUnpublished, p)
+	d.dispatchPost(ctx, EventPostUnpublished, p, nil)
 }
 
-func (d *Dispatcher) PostUpdated(ctx context.Context, p *content.Post) {
-	d.dispatchPost(ctx, EventPostUpdated, p)
+func (d *Dispatcher) PostUpdated(ctx context.Context, p *content.Post, previous *content.PostTaxonomy) {
+	d.dispatchPost(ctx, EventPostUpdated, p, previous)
 }
 
 func (d *Dispatcher) PostDeleted(ctx context.Context, p *content.Post) {
 	// The seam passes the pre-delete aggregate; the payload is built from it
 	// directly and the DB is never re-read for the deleted row.
-	d.dispatchPost(ctx, EventPostDeleted, p)
+	d.dispatchPost(ctx, EventPostDeleted, p, nil)
 }
 
 // envelope is the frozen webhook payload shape (development plan §8).
@@ -98,10 +108,11 @@ type postData struct {
 }
 
 type postPayload struct {
-	ID          string     `json:"id"`
-	Slug        string     `json:"slug"`
-	Status      string     `json:"status"`
-	PublishedAt *time.Time `json:"published_at"`
+	ID           string     `json:"id"`
+	Slug         string     `json:"slug"`
+	Status       string     `json:"status"`
+	PublishedAt  *time.Time `json:"published_at"`
+	PreviousSlug string     `json:"previous_slug,omitempty"`
 }
 
 // testData is the data object for webhook.test.
@@ -115,25 +126,40 @@ type testWebhookRef struct {
 	Name string `json:"name"`
 }
 
-// dispatchPost fans a post event out to every active webhook subscribed to it.
-func (d *Dispatcher) dispatchPost(ctx context.Context, event string, p *content.Post) {
+// dispatchPost queues deliveries for active event subscriptions whose taxonomy
+// filters match. An edit can affect either audience, so an update checks both
+// snapshots independently and queues at most one delivery per webhook.
+func (d *Dispatcher) dispatchPost(ctx context.Context, event string, p *content.Post, previous *content.PostTaxonomy) {
+	page := p.Row.Kind == store.PostKindPage
+	if page {
+		event = "page." + strings.TrimPrefix(event, "post.")
+	}
 	webhooks, err := store.ListActiveWebhooks(ctx, d.db)
 	if err != nil {
 		d.logger.Error("webhook dispatch: list active webhooks failed",
 			slog.String("event", event), slog.String("error", err.Error()))
 		return
 	}
-	data := postData{Post: postPayload{
+	payload := postPayload{
 		ID:          p.Row.ID,
 		Slug:        p.Row.Slug,
 		Status:      p.Row.Status,
 		PublishedAt: p.Row.PublishedAt,
-	}}
+	}
+	var data any = postData{Post: payload}
+	if page {
+		if previous != nil && previous.Slug != p.Row.Slug {
+			payload.PreviousSlug = previous.Slug
+		}
+		data = map[string]postPayload{"page": payload}
+	}
 	for _, wh := range webhooks {
-		if !containsEvent(wh.Events, event) {
+		if !slices.Contains(wh.Events, event) {
 			continue
 		}
-		if !MatchesFilters(wh.Filters, p) {
+		matches := matchesFilters(wh.Filters, p.Categories, p.Tags) ||
+			(previous != nil && matchesFilters(wh.Filters, previous.Categories, previous.Tags))
+		if !matches {
 			continue
 		}
 		if _, err := d.enqueue(ctx, wh, event, data); err != nil {
@@ -196,11 +222,11 @@ func (d *Dispatcher) enqueue(ctx context.Context, wh store.Webhook, event string
 	return row.ID, nil
 }
 
-func containsEvent(events []string, event string) bool {
-	for _, e := range events {
-		if e == event {
-			return true
-		}
-	}
-	return false
+func matchesFilters(filters store.WebhookFilters, categories []store.Category, tags []store.Tag) bool {
+	matchesCategory := len(filters.CategoryIDs) == 0 || slices.ContainsFunc(categories, func(category store.Category) bool {
+		return slices.Contains(filters.CategoryIDs, category.ID)
+	})
+	return matchesCategory && (len(filters.TagIDs) == 0 || slices.ContainsFunc(tags, func(tag store.Tag) bool {
+		return slices.Contains(filters.TagIDs, tag.ID)
+	}))
 }

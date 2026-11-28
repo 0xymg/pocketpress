@@ -99,6 +99,8 @@ describe('filterBlockMenu', () => {
 		const img = filterBlockMenu('photo').flatMap((g) => g.items).map((i) => i.action);
 		expect(img).toEqual(['image']);
 
+		expect(filterBlockMenu('form').flatMap(group => group.items).map(item => item.action)).toEqual(['form']);
+
 		const list = filterBlockMenu('LIST').flatMap((g) => g.items).map((i) => i.action);
 		expect(list).toEqual(['bullet', 'number']);
 	});

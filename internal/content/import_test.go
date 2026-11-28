@@ -10,7 +10,7 @@ import (
 	"github.com/pocketpress/pocketpress/internal/store"
 )
 
-func TestImportMarkdownHappyPath(t *testing.T) {
+func TestImportMarkdownBatchHappyPath(t *testing.T) {
 	env := newServiceEnv(t)
 	ctx := context.Background()
 
@@ -23,12 +23,12 @@ func TestImportMarkdownHappyPath(t *testing.T) {
 		"---\n\n" +
 		"## Section\n\nHello **world**.\n"
 
-	results, err := env.svc.ImportMarkdown(ctx, []MarkdownImportItem{{
+	results, err := env.svc.ImportMarkdownBatch(ctx, []MarkdownImportItem{{
 		Filename: "imported-post.md",
 		Markdown: md,
 	}}, env.authorID)
 	if err != nil {
-		t.Fatalf("ImportMarkdown() error = %v", err)
+		t.Fatalf("ImportMarkdownBatch() error = %v", err)
 	}
 	if len(results) != 1 || results[0].Post == nil || results[0].Error != nil {
 		t.Fatalf("results = %+v", results)
@@ -57,16 +57,16 @@ func TestImportMarkdownHappyPath(t *testing.T) {
 	}
 }
 
-func TestImportMarkdownPublish(t *testing.T) {
+func TestImportMarkdownBatchPublish(t *testing.T) {
 	env := newServiceEnv(t)
 	ctx := context.Background()
 
-	results, err := env.svc.ImportMarkdown(ctx, []MarkdownImportItem{{
+	results, err := env.svc.ImportMarkdownBatch(ctx, []MarkdownImportItem{{
 		Filename: "live.md",
 		Markdown: "---\ntitle: Live\nstatus: published\n---\n\nBody.\n",
 	}}, env.authorID)
 	if err != nil {
-		t.Fatalf("ImportMarkdown() error = %v", err)
+		t.Fatalf("ImportMarkdownBatch() error = %v", err)
 	}
 	if results[0].Post == nil || results[0].Post.Row.Status != store.PostStatusPublished {
 		t.Fatalf("want published, got %+v", results[0])
@@ -79,7 +79,7 @@ func TestImportMarkdownPublish(t *testing.T) {
 	}
 }
 
-func TestImportMarkdownFrontmatterAliasesAndDate(t *testing.T) {
+func TestImportMarkdownBatchFrontmatterAliasesAndDate(t *testing.T) {
 	env := newServiceEnv(t)
 	ctx := context.Background()
 
@@ -95,12 +95,12 @@ func TestImportMarkdownFrontmatterAliasesAndDate(t *testing.T) {
 		"date: 2024-03-01T12:00:00Z\n" +
 		"---\n\nHello body.\n"
 
-	results, err := env.svc.ImportMarkdown(ctx, []MarkdownImportItem{{
+	results, err := env.svc.ImportMarkdownBatch(ctx, []MarkdownImportItem{{
 		Filename: "aliased.md",
 		Markdown: md,
 	}}, env.authorID)
 	if err != nil {
-		t.Fatalf("ImportMarkdown() error = %v", err)
+		t.Fatalf("ImportMarkdownBatch() error = %v", err)
 	}
 	if results[0].Error != nil || results[0].Post == nil {
 		t.Fatalf("result = %+v", results[0])
@@ -135,16 +135,16 @@ func TestImportMarkdownFrontmatterAliasesAndDate(t *testing.T) {
 	}
 }
 
-func TestImportMarkdownPartialFailure(t *testing.T) {
+func TestImportMarkdownBatchPartialFailure(t *testing.T) {
 	env := newServiceEnv(t)
 	ctx := context.Background()
 
-	results, err := env.svc.ImportMarkdown(ctx, []MarkdownImportItem{
+	results, err := env.svc.ImportMarkdownBatch(ctx, []MarkdownImportItem{
 		{Filename: "ok.md", Markdown: "# Good\n\nOk.\n"},
 		{Filename: "bad.md", Markdown: "---\nstatus: scheduled\n---\n\nNope.\n"},
 	}, env.authorID)
 	if err != nil {
-		t.Fatalf("ImportMarkdown() error = %v", err)
+		t.Fatalf("ImportMarkdownBatch() error = %v", err)
 	}
 	if len(results) != 2 {
 		t.Fatalf("len(results) = %d", len(results))
@@ -157,16 +157,16 @@ func TestImportMarkdownPartialFailure(t *testing.T) {
 	}
 }
 
-func TestImportMarkdownEmptyRejected(t *testing.T) {
+func TestImportMarkdownBatchEmptyRejected(t *testing.T) {
 	env := newServiceEnv(t)
-	_, err := env.svc.ImportMarkdown(context.Background(), nil, env.authorID)
+	_, err := env.svc.ImportMarkdownBatch(context.Background(), nil, env.authorID)
 	var ve *ValidationError
 	if !errors.As(err, &ve) || ve.Fields["documents"] == "" {
 		t.Fatalf("err = %v", err)
 	}
 }
 
-func TestImportMarkdownReusesCategoriesAndTags(t *testing.T) {
+func TestImportMarkdownBatchReusesCategoriesAndTags(t *testing.T) {
 	env := newServiceEnv(t)
 	ctx := context.Background()
 
@@ -179,7 +179,7 @@ func TestImportMarkdownReusesCategoriesAndTags(t *testing.T) {
 		t.Fatalf("CreateTag() error = %v", err)
 	}
 
-	results, err := env.svc.ImportMarkdown(ctx, []MarkdownImportItem{{
+	results, err := env.svc.ImportMarkdownBatch(ctx, []MarkdownImportItem{{
 		Filename: "x.md",
 		Markdown: "---\ntitle: X\ncategories: [News]\ntags: [Go]\n---\n\nHi.\n",
 	}}, env.authorID)

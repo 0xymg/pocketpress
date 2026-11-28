@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,11 +19,8 @@ const webhookNameMax = 200
 
 // Validation messages.
 const (
-	nameRequiredMessage   = "Name is required."
-	nameTooLongMessage    = "Name must be at most 200 characters."
-	eventsInvalidMessage  = "Events must be a subset of: post.published, post.updated, post.unpublished, post.deleted."
-	categoryFilterMessage = "One or more category_ids do not exist."
-	tagFilterMessage      = "One or more tag_ids do not exist."
+	nameRequiredMessage = "Name is required."
+	nameTooLongMessage  = "Name must be at most 200 characters."
 )
 
 // ErrDeliveryNotFailed is returned by RetryDelivery when the delivery is not
@@ -53,23 +51,24 @@ func NewService(db *sql.DB, cipher *Cipher, dispatcher *Dispatcher, production b
 }
 
 // CreateInput is the resolved create body for a webhook. Active defaults to
-// true at the HTTP layer when the field is absent. Filters default to empty
-// (match all posts) when omitted.
+// true at the HTTP layer when the field is absent.
 type CreateInput struct {
-	Name    string
-	URL     string
-	Events  []string
-	Filters store.WebhookFilters
-	Active  bool
+	Name        string
+	URL         string
+	Events      []string
+	Active      bool
+	CategoryIDs []string
+	TagIDs      []string
 }
 
 // UpdatePatch is the partial-update body: each nil field is left unchanged.
 type UpdatePatch struct {
-	Name    *string
-	URL     *string
-	Events  *[]string
-	Filters *store.WebhookFilters
-	Active  *bool
+	Name        *string
+	URL         *string
+	Events      *[]string
+	Active      *bool
+	CategoryIDs *[]string
+	TagIDs      *[]string
 }
 
 // List returns every webhook, oldest first.
@@ -91,7 +90,14 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (store.Webhook, st
 	name := validateName(in.Name, fields)
 	url := validateURL(in.URL, s.production, fields)
 	events := validateEvents(in.Events, fields)
-	filters := s.validateFilters(ctx, in.Filters, fields)
+	categories, err := validateFilterIDs(ctx, s.db, in.CategoryIDs, nil, "category_ids", store.GetCategoryByID, fields)
+	if err != nil {
+		return store.Webhook{}, "", err
+	}
+	tags, err := validateFilterIDs(ctx, s.db, in.TagIDs, nil, "tag_ids", store.GetTagByID, fields)
+	if err != nil {
+		return store.Webhook{}, "", err
+	}
 	if len(fields) > 0 {
 		return store.Webhook{}, "", &content.ValidationError{Fields: fields}
 	}
@@ -110,7 +116,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (store.Webhook, st
 		URL:             url,
 		SecretEncrypted: encrypted,
 		Events:          events,
-		Filters:         filters,
+		Filters:         store.WebhookFilters{CategoryIDs: categories, TagIDs: tags},
 		Active:          in.Active,
 	})
 	if err != nil {
@@ -124,7 +130,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (store.Webhook, st
 // and a *content.ValidationError on validation failure. The secret is never
 // touched here (use RotateSecret).
 func (s *Service) Update(ctx context.Context, id string, patch UpdatePatch) (store.Webhook, error) {
-	existing, err := store.GetWebhookByID(ctx, s.db, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Webhook{}, err
+	}
+	defer tx.Rollback()
+
+	existing, err := store.GetWebhookByID(ctx, tx, id)
 	if err != nil {
 		return store.Webhook{}, err
 	}
@@ -142,30 +154,45 @@ func (s *Service) Update(ctx context.Context, id string, patch UpdatePatch) (sto
 	if patch.Events != nil {
 		events = validateEvents(*patch.Events, fields)
 	}
-	filters := existing.Filters
-	if patch.Filters != nil {
-		filters = s.validateFilters(ctx, *patch.Filters, fields)
-	}
 	active := existing.Active
 	if patch.Active != nil {
 		active = *patch.Active
+	}
+	filters := existing.Filters
+	if patch.CategoryIDs != nil {
+		filters.CategoryIDs, err = validateFilterIDs(ctx, tx, *patch.CategoryIDs, existing.Filters.CategoryIDs, "category_ids", store.GetCategoryByID, fields)
+		if err != nil {
+			return store.Webhook{}, err
+		}
+	}
+	if patch.TagIDs != nil {
+		filters.TagIDs, err = validateFilterIDs(ctx, tx, *patch.TagIDs, existing.Filters.TagIDs, "tag_ids", store.GetTagByID, fields)
+		if err != nil {
+			return store.Webhook{}, err
+		}
 	}
 	if len(fields) > 0 {
 		return store.Webhook{}, &content.ValidationError{Fields: fields}
 	}
 
-	if err := store.UpdateWebhook(ctx, s.db, id, store.WebhookUpdate{
-		Name:            name,
-		URL:             url,
-		SecretEncrypted: existing.SecretEncrypted,
-		Events:          events,
-		Filters:         filters,
-		Active:          active,
+	if err := store.UpdateWebhook(ctx, tx, id, store.WebhookUpdate{
+		Name:    name,
+		URL:     url,
+		Events:  events,
+		Filters: filters,
+		Active:  active,
 	}); err != nil {
 		return store.Webhook{}, err
 	}
+	updated, err := store.GetWebhookByID(ctx, tx, id)
+	if err != nil {
+		return store.Webhook{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return store.Webhook{}, err
+	}
 	s.logger.Info("webhook updated", slog.String("webhook_id", id))
-	return store.GetWebhookByID(ctx, s.db, id)
+	return updated, nil
 }
 
 // RotateSecret generates a new signing secret for a webhook, stores its
@@ -294,7 +321,7 @@ func validateEvents(events []string, fields map[string]string) []string {
 	for _, e := range events {
 		e = strings.TrimSpace(e)
 		if !IsSubscribableEvent(e) {
-			fields["events"] = eventsInvalidMessage
+			fields["events"] = "Supported events: " + strings.Join(SubscribableEvents, ", ") + "."
 			continue
 		}
 		if seen[e] {
@@ -306,48 +333,28 @@ func validateEvents(events []string, fields map[string]string) []string {
 	return out
 }
 
-// validateFilters de-duplicates ids, confirms every category/tag id exists,
-// and records field errors under "filters" / "category_ids" / "tag_ids".
-func (s *Service) validateFilters(ctx context.Context, in store.WebhookFilters, fields map[string]string) store.WebhookFilters {
-	cats := dedupeIDs(in.CategoryIDs)
-	tags := dedupeIDs(in.TagIDs)
-
-	for _, id := range cats {
-		if id == "" {
-			fields["category_ids"] = categoryFilterMessage
-			continue
-		}
-		if _, err := store.GetCategoryByID(ctx, s.db, id); err != nil {
-			fields["category_ids"] = categoryFilterMessage
-			break
-		}
-	}
-	for _, id := range tags {
-		if id == "" {
-			fields["tag_ids"] = tagFilterMessage
-			continue
-		}
-		if _, err := store.GetTagByID(ctx, s.db, id); err != nil {
-			fields["tag_ids"] = tagFilterMessage
-			break
-		}
-	}
-	return store.WebhookFilters{CategoryIDs: cats, TagIDs: tags}.Normalize()
-}
-
-func dedupeIDs(ids []string) []string {
-	if ids == nil {
-		return []string{}
-	}
+// A deleted term can remain in a saved filter. Retaining that ID keeps the
+// filter restricted and lets the owner edit other fields or remove it later.
+func validateFilterIDs[T any](ctx context.Context, db store.DBTX, ids, existing []string, field string,
+	get func(context.Context, store.DBTX, string) (T, error), fields map[string]string,
+) ([]string, error) {
 	seen := make(map[string]bool, len(ids))
-	out := make([]string, 0, len(ids))
+	result := make([]string, 0, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
+		if seen[id] {
 			continue
 		}
+		if !slices.Contains(existing, id) {
+			if _, err := get(ctx, db, id); errors.Is(err, store.ErrNotFound) {
+				fields[field] = "Select existing terms."
+				return nil, nil
+			} else if err != nil {
+				return nil, err
+			}
+		}
 		seen[id] = true
-		out = append(out, id)
+		result = append(result, id)
 	}
-	return out
+	return result, nil
 }

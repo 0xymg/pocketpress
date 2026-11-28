@@ -17,7 +17,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/pocketpress/pocketpress/internal/app"
+	"github.com/pocketpress/pocketpress/internal/auth"
+	"github.com/pocketpress/pocketpress/internal/captcha"
 	pphttp "github.com/pocketpress/pocketpress/internal/http"
+	"github.com/pocketpress/pocketpress/internal/invitemail"
 	"github.com/pocketpress/pocketpress/internal/media"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
@@ -44,6 +47,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(newMigrateCmd())
 	root.AddCommand(newBackupCmd())
 	root.AddCommand(newUserCmd())
+	root.AddCommand(newMCPCmd())
 
 	return root
 }
@@ -70,7 +74,11 @@ func newServeCmd() *cobra.Command {
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
-			mediaDriver, err := media.NewDriver(media.Config{
+			invitationMailer, err := invitemail.New(cfg.InvitationSMTP, cfg.PublicURL)
+			if err != nil {
+				return err
+			}
+			mediaConfig := media.Config{
 				DataDir:          cfg.DataDir,
 				StorageDriver:    cfg.StorageDriver,
 				S3Endpoint:       cfg.S3Endpoint,
@@ -79,15 +87,29 @@ func newServeCmd() *cobra.Command {
 				S3AccessKey:      cfg.S3AccessKey,
 				S3SecretKey:      cfg.S3SecretKey,
 				S3ForcePathStyle: cfg.S3ForcePathStyle,
-			})
+			}
+			mediaDriver, err := media.NewDriver(mediaConfig)
 			if err != nil {
 				return err
 			}
+			setupDrivers := make(map[string]media.Driver)
+			if cfg.StorageDriver == media.DriverS3 {
+				local, err := media.NewLocalDriver(cfg.DataDir)
+				if err != nil {
+					return err
+				}
+				setupDrivers[media.DriverLocal] = local
+			} else if cfg.S3Endpoint != "" && cfg.S3Bucket != "" && cfg.S3AccessKey != "" && cfg.S3SecretKey != "" {
+				s3, err := media.NewS3Driver(mediaConfig)
+				if err != nil {
+					logger.Warn("S3 is unavailable in setup: check the configured endpoint")
+				} else {
+					setupDrivers[media.DriverS3] = s3
+				}
+			}
 
-			// Resolve the preview-token secret. An unset PP_APP_SECRET is not
-			// fatal yet (Phase 8 adds production fail-fast); we generate an
-			// ephemeral one and warn that preview tokens won't survive a
-			// restart.
+			// Development can use an ephemeral preview-token secret.
+			// Production secrets have already been validated above.
 			appSecret, ephemeral, err := app.ResolvePreviewSecret(cfg.AppSecret)
 			if err != nil {
 				return err
@@ -111,21 +133,24 @@ func newServeCmd() *cobra.Command {
 			// once the store is ready rather than a prebuilt handler. Build
 			// returns the shared content service and delivery worker so
 			// app.Serve can run the scheduler and worker over them.
-			build := func(db *sql.DB) app.Components {
+			build := func(db *sql.DB, setup auth.DatabaseSetup) app.Components {
 				srv := pphttp.Build(pphttp.Config{
-					Logger:         logger,
-					Version:        app.Version,
-					DB:             db,
-					SecureCookies:  cfg.IsProduction(),
-					MediaDriver:    mediaDriver,
-					DataDir:        cfg.DataDir,
-					MaxUploadMB:    cfg.MaxUploadMB,
-					CORSOrigins:    cfg.CORSOrigins,
-					AppSecret:      appSecret,
-					EncryptionKey:  encryptionKey,
-					Production:     cfg.IsProduction(),
-					PublicURL:      cfg.PublicURL,
-					TrustedProxies: cfg.TrustedProxies,
+					Logger:            logger,
+					Version:           app.Version,
+					DB:                db,
+					SetupDatabase:     setup,
+					SecureCookies:     cfg.IsProduction(),
+					MediaDriver:       mediaDriver,
+					SetupMediaDrivers: setupDrivers,
+					MaxUploadMB:       cfg.MaxUploadMB,
+					CORSOrigins:       cfg.CORSOrigins,
+					AppSecret:         appSecret,
+					EncryptionKey:     encryptionKey,
+					Production:        cfg.IsProduction(),
+					PublicURL:         cfg.PublicURL,
+					TrustedProxies:    cfg.TrustedProxies,
+					FormCaptcha:       captcha.New(cfg.FormCaptcha, nil),
+					InvitationMailer:  invitationMailer,
 				})
 				return app.Components{Handler: srv.Handler, Content: srv.Content, Worker: srv.Worker}
 			}
@@ -176,7 +201,7 @@ func newMigrateUpCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := app.Load()
 
-			st, err := store.Open(cfg.DataDir)
+			st, err := cfg.OpenStore(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -210,7 +235,7 @@ func newMigrateDownCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := app.Load()
 
-			st, err := store.Open(cfg.DataDir)
+			st, err := cfg.OpenStore(cmd.Context())
 			if err != nil {
 				return err
 			}

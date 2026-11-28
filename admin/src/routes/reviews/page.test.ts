@@ -1,71 +1,49 @@
-import { render, screen, waitFor } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('$lib/api', () => ({
-	ApiError: class ApiError extends Error {},
-	listPosts: vi.fn(),
-	approveReview: vi.fn(),
-	requestChanges: vi.fn(),
-	withdrawReview: vi.fn()
-}));
-
-import { listPosts } from '$lib/api';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, expect, it, vi } from 'vitest';
 import Page from './+page.svelte';
 
-describe('/reviews page', () => {
-	beforeEach(() => {
-		vi.mocked(listPosts).mockReset();
+afterEach(() => vi.unstubAllGlobals());
+
+it('reviews the saved working copy and requests changes on that exact submission', async () => {
+	const review = {
+		content_id: 'page-1', id: 'submission-7', kind: 'page', title: 'A new landing page',
+		working_copy: true, submitted_by: 'Copywriter', submitted_by_agent: true,
+		status: 'pending', note: '', submitted_at: '2026-11-21T00:00:00Z'
+	};
+	const post = {
+		title: review.title, excerpt: '', content_json: '{}', content_html: '<p>New copy</p>',
+		custom_fields: {}, seo_title: '', seo_description: '', cover_image: null
+	};
+	const base = '/api/admin/v1/posts/page-1';
+	const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+		const path = input.toString();
+		if (path.endsWith('/reviews')) return Response.json({ reviews: [review] });
+		if (path === base + '/working-draft') return Response.json({ post, working_draft: {} });
+		if (path.endsWith('/custom-field-groups?kind=page')) {
+			return Response.json({ groups: [{ fields: [{ key: 'cta', label: 'CTA', required: true }] }] });
+		}
+		if (path === base + '/working-draft/preview-token') {
+			return Response.json({ preview_url: 'https://example.test/page-preview' });
+		}
+		if (path === base + '/review/changes') {
+			const body = JSON.parse(String(init?.body));
+			expect(body).toEqual({ review_id: review.id, note: 'Please update the CTA.' });
+			review.status = 'changes_requested';
+			review.note = body.note;
+			return Response.json({ review });
+		}
+		throw new Error('Unexpected request ' + path);
 	});
-
-	it('lists pending review posts', async () => {
-		vi.mocked(listPosts).mockResolvedValue({
-			posts: [
-				{
-					id: 'p1',
-					title: 'Needs eyes',
-					slug: 'needs-eyes',
-					status: 'draft',
-					excerpt: '',
-					featured: false,
-					locale: 'en',
-					author: { id: 'u1', name: 'Ada', slug: 'ada' },
-					categories: [],
-					tags: [],
-					cover_image: null,
-					og_image: null,
-					scheduled_for: null,
-					published_at: null,
-					review_status: 'pending',
-					review_note: '',
-					reviewed_by: null,
-					reviewed_at: null,
-					submitted_for_review_at: '2026-11-27T12:00:00Z',
-					created_at: '2026-11-27T11:00:00Z',
-					updated_at: '2026-11-27T12:00:00Z'
-				}
-			],
-			meta: { page: 1, per_page: 50, total_items: 1, total_pages: 1 }
-		});
-
-		render(Page);
-		await waitFor(() => {
-			expect(screen.getByText('Needs eyes')).toBeInTheDocument();
-		});
-		expect(listPosts).toHaveBeenCalledWith(
-			expect.objectContaining({ review_status: 'pending' })
-		);
-		expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument();
-	});
-
-	it('shows empty state when nothing is pending', async () => {
-		vi.mocked(listPosts).mockResolvedValue({
-			posts: [],
-			meta: { page: 1, per_page: 50, total_items: 0, total_pages: 0 }
-		});
-
-		render(Page);
-		await waitFor(() => {
-			expect(screen.getByText('No posts pending review.')).toBeInTheDocument();
-		});
-	});
+	vi.stubGlobal('fetch', fetchMock);
+	render(Page);
+	await fireEvent.click(await screen.findByRole('button', { name: 'View draft' }));
+	expect(await screen.findByRole('link', { name: /Preview on site/ })).toHaveAttribute('href', 'https://example.test/page-preview');
+	expect(screen.getByRole('link', { name: 'Open editor' })).toHaveAttribute('href', '/pages/page-1');
+	expect(screen.getByRole('button', { name: 'Approve and publish' })).toBeDisabled();
+	await fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
+	await fireEvent.input(screen.getByRole('textbox', { name: 'What needs to change?' }), { target: { value: 'Please update the CTA.' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Send feedback' }));
+	await screen.findByText('No drafts are awaiting review.');
+	await fireEvent.click(screen.getByRole('button', { name: /Changes requested/ }));
+	expect(await screen.findByText('Please update the CTA.')).toBeInTheDocument();
 });

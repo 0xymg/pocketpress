@@ -31,6 +31,8 @@ PocketPress is not a website builder and not a generic CMS. It gives an existing
 
 A developer has already built a website using Next.js, Astro, Nuxt, SvelteKit or another frontend framework. They deploy PocketPress, create an editor account, connect the API and hand the writing dashboard to whoever will publish content.
 
+On a small team, the developer maintains the frontend templates and the marketer independently updates blog and marketing content within those templates. Agents can help prepare drafts for editorial review.
+
 ---
 
 ## 1. MVP scope
@@ -41,6 +43,7 @@ A developer has already built a website using Next.js, Astro, Nuxt, SvelteKit or
 - First-run setup wizard
 - Owner and editor authentication
 - Posts
+- Standalone pages
 - Categories
 - Tags
 - Cover images and media uploads
@@ -52,6 +55,7 @@ A developer has already built a website using Next.js, Astro, Nuxt, SvelteKit or
 - Canonical URL
 - Open Graph image
 - Public REST API
+- Full-text content search
 - Preview tokens
 - Publish/update/delete webhooks
 - Local file storage
@@ -61,10 +65,17 @@ A developer has already built a website using Next.js, Astro, Nuxt, SvelteKit or
 - Single executable release
 - Backup command
 - OpenAPI specification
+- TypeScript SDK for posts, pages and taxonomy
+- Typed custom fields for posts and pages
+- Scoped Agent API and MCP server
+- Form builder with hosted or embedded forms and submission management
+
+See [the first public beta roadmap](#16-release-roadmap) for the remaining
+implementation order and release criteria.
 
 ### Explicitly excluded from v0.1
 
-- Themes
+- Public website themes
 - Plugins
 - Website rendering
 - Page builder
@@ -74,14 +85,11 @@ A developer has already built a website using Next.js, Astro, Nuxt, SvelteKit or
 - Memberships
 - Comments
 - E-commerce
-- Forms
 - GraphQL
 - Multi-site management
 - Collaborative real-time editing
 - Localization
 - Analytics
-- Search
-- JavaScript SDK
 
 Do not add excluded features while implementing the MVP.
 
@@ -100,7 +108,7 @@ Use the standard library `net/http` with Go 1.22+ `ServeMux` routing patterns an
 This foundation exists because:
 
 - **No framework lock-in.** The application owns its full request lifecycle instead of adapting around a third-party framework's conventions.
-- **Full control of the public API surface.** `/api/v1` is the only contract that exists; there is no internal framework API to accidentally expose or work around.
+- **Full control of integration contracts.** The public read API, authenticated Agent API and MCP server expose explicit versioned contracts backed by PocketPress's own services.
 - **Minimal dependency tree.** Fewer dependencies mean fewer supply-chain and upgrade risks, and a codebase that is easier to read end to end.
 - **Single static binary.** A CGO-free stack cross-compiles cleanly to a single executable for every target platform.
 
@@ -381,7 +389,7 @@ Singleton table (single row).
 | `name` | text | Required |
 | `prefix` | text | Display identifier |
 | `token_hash` | text | Never store raw token |
-| `scopes` | JSON/string[] | `content:read`, `preview:read` |
+| `scopes` | JSON/string[] | Granted agent capabilities. Publishing requires its own scope. |
 | `expires_at` | date | Optional |
 | `last_used_at` | date | Optional |
 | `revoked_at` | date | Optional |
@@ -1092,7 +1100,7 @@ Golden path:
 
 PocketPress v0.1 is complete only when a new user can:
 
-1. Start it using one Docker command or one executable.
+1. Start it from the documented Docker Compose configuration or standalone executable with production secrets configured.
 2. Complete setup without opening a database console.
 3. Log into a clean admin application.
 4. Write, format and save a post.
@@ -1103,33 +1111,179 @@ PocketPress v0.1 is complete only when a new user can:
 9. Retrieve the published post through a documented API.
 10. Trigger a signed webhook that rebuilds the external website.
 11. Back up and restore the installation.
-
-Anything beyond this list belongs to a later release unless it fixes security, data loss or severe usability problems.
+12. Create, preview and publish a standalone page, then render it through the REST API or SDK.
+13. Update typed marketing fields through the editor and render their published values in a frontend template.
+14. Connect an agent through MCP, produce a draft for editorial review and verify that publishing requires a separately granted permission.
 
 ---
 
-## 16. Post-MVP roadmap
+## 16. Release roadmap
 
-### v0.2
+### v0.1 first public beta
 
-- RSS/Atom feed endpoint
-- Sitemap endpoint
-- JavaScript/TypeScript SDK
-- Import from Markdown
-- Import from Ghost/WordPress export
-- Full-text search
-- Image dimensions and transformations
-- Webhook filters
-- API key management for private content APIs
+Complete the four items below in order before opening the beta.
 
-### v0.3
+#### 1. Production security and Docker
+
+- Document a fresh production install with Compose. Pass `PP_APP_SECRET` and
+  `PP_ENCRYPTION_KEY` to the container, with required values supplied by the
+  operator. Keep data in a persistent volume and document HTTPS reverse proxy
+  configuration, public URL and trusted proxy settings.
+- Verify secure sessions, explicit CORS, request and upload limits, login rate
+  limiting, webhook destination restrictions and draft visibility.
+- **Done when** a clean production Compose install boots, passes its health
+  check, supports setup and HTTPS login, and retains data after a container
+  restart. Missing required secrets must fail with a clear error. Verify backup
+  and restore with sample posts and local media.
+
+Compose now forwards production settings and binds its HTTP port to host
+loopback by default. The production smoke scenario passed against the
+standalone binary with a TLS proxy, including session and content persistence
+across restart and restoration of a published post and its image. Compose
+configuration was validated locally. Runtime verification of the container
+and named volume is assigned to the production CI job.
+
+#### 2. Pages API and SDK parity
+
+- Build on the existing public page list and detail endpoints. Add typed
+  `pages.list()` and `pages.get(slug)` to the SDK, with matching pagination,
+  filtering, errors and cache behavior. Update OpenAPI and frontend examples.
+- Complete page preview and page-specific publish, update, unpublish and delete
+  events so a frontend can revalidate the affected page. Include published
+  pages in the sitemap when their frontend URL mapping is configured. RSS and
+  Atom remain blog post feeds.
+- **Done when** a frontend can render and preview a page through documented
+  integrations, revalidate it after a change and receive a 404 from the
+  public detail endpoint while the page is unpublished. Existing post
+  integrations retain their behavior.
+
+Implemented typed page SDK methods, signed preview routes, page lifecycle
+webhooks and sitemap mapping. The integration tests cover draft visibility,
+preview access, published sitemap entries, and invalidation after a rename.
+
+#### 3. Custom Fields (ACF-style)
+
+- Let an owner define named, typed field groups for posts and pages. Start with
+  text, long text, URL, number, boolean, select and media reference fields,
+  with required values, defaults and server-side validation as appropriate.
+- Show those fields in the editor and expose typed published values through the
+  REST API and SDK. The frontend defines the rendering, allowing a marketer to
+  update a hero headline, CTA label or link and preview the result.
+- **Done when** an owner can configure a field group and an editor can change
+  its values without a code change. Verify validation, preview, publication and
+  compatibility with existing posts and pages.
+
+Implemented owner-managed field groups, editor controls, revision snapshots,
+publication checks and typed public and preview values. The same definitions
+and validation apply to agent edits.
+
+#### 4. Agent API and MCP server
+
+- Expose authenticated tools to discover and read permitted content, create and
+  update post and page drafts, set metadata and custom fields, use permitted
+  media, and generate previews. Use shared content services and validation
+  across the Agent API and MCP server.
+- Give agents revocable, scoped credentials that allow draft work by default.
+  Require a separate permission for publishing, scheduling and any operation
+  that changes live content. Record which agent changed content so editors can
+  review its work in the usual editorial flow.
+- **Done when** a supported MCP client can create or edit a draft with metadata
+  and media and hand its preview to an editor. Test server-side rejection of
+  publishing and live edits with draft-only credentials, demonstrate publishing
+  with an explicitly granted scope, and verify credential revocation.
+
+Implemented scoped and revocable credentials, entry activity history, the Agent
+API and a local stdio MCP bridge. Verified media upload, draft creation, preview,
+explicit publication and revocation using the compiled binary.
+
+### Implementation checkpoints
+
+#### Public discovery (2026-11-20)
+
+The first feature slice implements RSS/Atom summary feeds and an XML sitemap.
+It adds the optional `settings.post_url_template` field (migration
+`0003_discovery`) and owner configuration in General settings. The template
+must be an absolute HTTP(S) URL containing `{slug}` in its path or query;
+valid per-post canonical URLs take priority. Existing installations are left
+unconfigured rather than assuming a frontend routing convention.
+
+Endpoints: `/api/v1/feed.xml`, `/api/v1/atom.xml`, `/api/v1/sitemap.xml`.
+They share the public API availability/visibility rules. Feeds default to 20
+entries (`limit` capped at 100); sitemap ignores pagination, deduplicates
+same-origin URLs, and fails explicitly above 50,000 posts or 50 MiB. An unset
+template returns `409 post_url_template_required`. Successful XML responses
+support HEAD, representation ETags and conditional 304s with 60-second caching.
+See `docs/integration.md` for product-domain sitemap hosting and feed discovery.
+
+Core XML/URL/cache and store/HTTP/UI tests, direct SQLite migration/query
+checks, lint/type-check and the full build have passed. The Playwright suite
+was blocked at Chromium launch by macOS MachPort permissions when this
+checkpoint was recorded.
+
+#### Markdown import (2026-11-20)
+
+Implemented `/posts/import` and authenticated owner/editor preview/confirm
+endpoints at `/api/admin/v1/posts/import/markdown[/preview]`. File upload supports
+UTF-8 `.md`/`.markdown` sources up to 1 MiB, with bounded YAML frontmatter for
+`title`, `slug`, `excerpt`, `categories` and `tags`. Lexical conversion preserves
+supported rich text; preview HTML is sanitized on the server. Title/slug edits
+require refreshed validation. Local images remain references, not uploaded assets.
+
+Preview has no writes. Confirmation always creates a new draft under the signed-in
+user, atomically including missing taxonomy, joins and revision #1. Existing
+slugs cannot be overwritten. Unknown/source publication metadata is reported as
+ignored. No schema migration is needed. See `docs/markdown-import.md` for the
+supported syntax, limits, request contract and sample file.
+
+Parser/conversion/service/API/page tests, admin lint/type-check and the application
+build passed. Browser E2E was blocked locally at Chromium launch when this
+checkpoint was recorded.
+
+#### Ghost and WordPress export import
+
+The Posts dashboard now accepts Ghost content JSON and WordPress WXR XML.
+Users review export posts, select a batch, edit title or slug, and confirm
+creation of new drafts. Associated taxonomy and initial revisions are saved
+in the same transaction. Source image references are retained. The guide
+at docs/blog-export-import.md describes format coverage and limits.
+
+#### Full-text search
+
+SQLite FTS5 searches post titles, excerpts and plain-text bodies. The
+migration backfills existing posts and keeps the index updated on writes.
+Admin searches include drafts according to their status filter. Public
+lists accept `search` and retain published-only visibility and existing list
+filters. See docs/integration.md for examples.
+
+#### JavaScript and TypeScript SDK
+
+The standalone `@pocketpress/sdk` package reads published posts, categories
+and tags through `/api/v1`. It includes post search and list filters,
+pagination, typed responses and API errors. The integration guide shows how
+to build and install the npm tarball and use it in a product frontend.
+
+#### Image transformations
+
+Existing file URLs accept `width`, `height` and `format` for proportional
+JPEG, PNG and WebP variants. Original uploads are served as-is when no
+transformation is requested. Variants work with both storage drivers and use
+bounded in-memory caching, ETags and conditional requests. See the OpenAPI
+specification and docs/integration.md for parameters and limits.
+
+#### Webhook filters
+
+Webhook settings accept optional category and tag ID lists. Each nonempty
+group requires one matching term. Updates check both the post's previous
+and current associations so the previous audience can rebuild. Migration
+`0005_webhook_filters` gives existing subscriptions empty filters.
+
+### Post-beta candidates
 
 - Multiple authors with richer profiles
 - Localization
 - Content scheduling calendar
 - Draft review workflow
 - Content duplication templates
-- Per-post custom metadata object
 
 ### Later, only after demand
 
@@ -1157,7 +1311,7 @@ Product rule:
 PocketPress is not a website builder and not a generic CMS. It provides a writing dashboard and a stable headless content API for an existing product website.
 
 Architecture rule:
-Build PocketPress as a fully standalone Go application: stdlib net/http with Go 1.22+ ServeMux patterns, SQLite via modernc.org/sqlite, embedded SQL migrations with a custom runner, and a custom session-based auth layer. Do not introduce an embedded framework. Do not expose internal storage schema as PocketPress's external API. All external integrations must use the custom versioned /api/v1 API.
+Build PocketPress as a fully standalone Go application: stdlib net/http with Go 1.22+ ServeMux patterns, SQLite via modernc.org/sqlite, embedded SQL migrations with a custom runner, and a custom session-based auth layer. Do not introduce an embedded framework. Keep the storage schema internal. Frontends use the versioned public content API. Agent and MCP integrations use authenticated, scoped capabilities.
 
 Working rules:
 1. Implement only the requested phase.

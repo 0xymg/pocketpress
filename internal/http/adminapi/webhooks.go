@@ -17,41 +17,31 @@ const (
 	deliveriesMaxPerPage     = 100
 )
 
-// webhookFiltersDTO is the additive filters object on a webhook (v0.2).
-type webhookFiltersDTO struct {
-	CategoryIDs []string `json:"category_ids"`
-	TagIDs      []string `json:"tag_ids"`
-}
-
-// webhookDTO is the WH shape. The signing secret is never included here
-// (it is returned only by create and rotate-secret). filters is additive (v0.2).
+// webhookDTO is the frozen WH shape. The signing secret is never included here
+// (it is returned only by create and rotate-secret).
 type webhookDTO struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	URL       string            `json:"url"`
-	Events    []string          `json:"events"`
-	Filters   webhookFiltersDTO `json:"filters"`
-	Active    bool              `json:"active"`
-	CreatedAt time.Time         `json:"created_at"`
+	Filters     store.WebhookFilters `json:"filters"`
+	ID          string               `json:"id"`
+	Name        string               `json:"name"`
+	URL         string               `json:"url"`
+	Events      []string             `json:"events"`
+	CategoryIDs []string             `json:"category_ids"`
+	TagIDs      []string             `json:"tag_ids"`
+	Active      bool                 `json:"active"`
+	CreatedAt   time.Time            `json:"created_at"`
 }
 
 func toWebhookDTO(w store.Webhook) webhookDTO {
-	events := w.Events
-	if events == nil {
-		events = []string{}
-	}
-	f := w.Filters.Normalize()
 	return webhookDTO{
-		ID:     w.ID,
-		Name:   w.Name,
-		URL:    w.URL,
-		Events: events,
-		Filters: webhookFiltersDTO{
-			CategoryIDs: f.CategoryIDs,
-			TagIDs:      f.TagIDs,
-		},
-		Active:    w.Active,
-		CreatedAt: w.CreatedAt,
+		Filters:     w.Filters.Normalize(),
+		ID:          w.ID,
+		Name:        w.Name,
+		URL:         w.URL,
+		Events:      append([]string{}, w.Events...),
+		CategoryIDs: append([]string{}, w.Filters.CategoryIDs...),
+		TagIDs:      append([]string{}, w.Filters.TagIDs...),
+		Active:      w.Active,
+		CreatedAt:   w.CreatedAt,
 	}
 }
 
@@ -103,11 +93,13 @@ func (h *Handler) listWebhooks(w http.ResponseWriter, r *http.Request) {
 // field is absent.
 func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name    string                `json:"name"`
-		URL     string                `json:"url"`
-		Events  []string              `json:"events"`
-		Filters *store.WebhookFilters `json:"filters"`
-		Active  *bool                 `json:"active"`
+		Filters     *store.WebhookFilters `json:"filters"`
+		Name        string                `json:"name"`
+		URL         string                `json:"url"`
+		Events      []string              `json:"events"`
+		Active      *bool                 `json:"active"`
+		CategoryIDs []string              `json:"category_ids"`
+		TagIDs      []string              `json:"tag_ids"`
 	}
 	if !h.decode(w, r, &req) {
 		return
@@ -117,17 +109,23 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if req.Active != nil {
 		active = *req.Active
 	}
-	filters := store.WebhookFilters{}
+
 	if req.Filters != nil {
-		filters = *req.Filters
+		if req.CategoryIDs == nil {
+			req.CategoryIDs = req.Filters.CategoryIDs
+		}
+		if req.TagIDs == nil {
+			req.TagIDs = req.Filters.TagIDs
+		}
 	}
 
 	wh, secret, err := h.webhook.Create(r.Context(), webhook.CreateInput{
-		Name:    req.Name,
-		URL:     req.URL,
-		Events:  req.Events,
-		Filters: filters,
-		Active:  active,
+		Name:        req.Name,
+		URL:         req.URL,
+		Events:      req.Events,
+		Active:      active,
+		CategoryIDs: req.CategoryIDs,
+		TagIDs:      req.TagIDs,
 	})
 	if err != nil {
 		h.handleContentError(w, err, "Webhook not found.")
@@ -142,22 +140,34 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 // updateWebhook (PATCH /webhooks/{id}, owner only) applies a partial update.
 func (h *Handler) updateWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name    *string               `json:"name"`
-		URL     *string               `json:"url"`
-		Events  *[]string             `json:"events"`
-		Filters *store.WebhookFilters `json:"filters"`
-		Active  *bool                 `json:"active"`
+		Filters     *store.WebhookFilters `json:"filters"`
+		Name        *string               `json:"name"`
+		URL         *string               `json:"url"`
+		Events      *[]string             `json:"events"`
+		Active      *bool                 `json:"active"`
+		CategoryIDs *[]string             `json:"category_ids"`
+		TagIDs      *[]string             `json:"tag_ids"`
 	}
 	if !h.decode(w, r, &req) {
 		return
 	}
 
+	if req.Filters != nil {
+		if req.CategoryIDs == nil {
+			req.CategoryIDs = &req.Filters.CategoryIDs
+		}
+		if req.TagIDs == nil {
+			req.TagIDs = &req.Filters.TagIDs
+		}
+	}
+
 	wh, err := h.webhook.Update(r.Context(), r.PathValue("id"), webhook.UpdatePatch{
-		Name:    req.Name,
-		URL:     req.URL,
-		Events:  req.Events,
-		Filters: req.Filters,
-		Active:  req.Active,
+		Name:        req.Name,
+		URL:         req.URL,
+		Events:      req.Events,
+		Active:      req.Active,
+		CategoryIDs: req.CategoryIDs,
+		TagIDs:      req.TagIDs,
 	})
 	if err != nil {
 		h.handleContentError(w, err, "Webhook not found.")

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -603,7 +604,7 @@ func TestPublicPostSerializerShape(t *testing.T) {
 		"excerpt": "An excerpt.", "content_html": "<p>Body</p>",
 		"cover_image": cover["id"], "categories": []string{catID}, "tags": []string{tagID},
 		"featured": true, "seo_title": "SEO Title", "seo_description": "SEO description.",
-		"canonical_url": "https://example.com/full-post", "og_image": cover["id"],
+		"canonical_url": "https://example.com/full-post",
 	})
 	env.publishPost(t, full["id"].(string), now.Add(-time.Minute))
 
@@ -672,8 +673,8 @@ func TestPublicPostSerializerShape(t *testing.T) {
 	if seo["canonical_url"] != "https://example.com/full-post" {
 		t.Fatalf("data.seo.canonical_url = %v, want the set value", seo["canonical_url"])
 	}
-	if ogURL, _ := seo["og_image_url"].(string); ogURL == "" {
-		t.Fatalf("data.seo.og_image_url = %v, want a populated URL", seo["og_image_url"])
+	if seo["og_image_url"] != url {
+		t.Fatalf("data.seo.og_image_url = %v, want cover URL %q", seo["og_image_url"], url)
 	}
 
 	cats, _ := data["categories"].([]any)
@@ -703,6 +704,42 @@ func TestPublicPostSerializerShape(t *testing.T) {
 	}
 	if cats, _ := data["categories"].([]any); len(cats) != 0 {
 		t.Fatalf("bare post data.categories = %v, want empty", data["categories"])
+	}
+}
+
+func TestPublicSocialImageSelection(t *testing.T) {
+	env := newTestEnv(t, false)
+	env.setup(t)
+	cover := env.createMedia(t, "cover.png", pngBytes(t))
+	og := env.createMedia(t, "og.png", pngBytes(t))
+
+	for _, tc := range []struct {
+		slug, kind, collection string
+		coverID, ogID          any
+		wantCover, wantOG      any
+	}{
+		{slug: "separate-images", kind: "post", collection: "posts", coverID: cover["id"], ogID: og["id"], wantCover: cover["url"], wantOG: og["url"]},
+		{slug: "cover-only", kind: "post", collection: "posts", coverID: cover["id"], wantCover: cover["url"], wantOG: cover["url"]},
+		{slug: "og-only", kind: "post", collection: "posts", ogID: og["id"], wantOG: og["url"]},
+		{slug: "page-cover", kind: "page", collection: "pages", coverID: cover["id"], wantCover: cover["url"]},
+	} {
+		t.Run(tc.slug, func(t *testing.T) {
+			post := env.createPost(t, map[string]any{"title": tc.slug, "slug": tc.slug, "kind": tc.kind,
+				"cover_image": tc.coverID, "og_image": tc.ogID})
+			id := post["id"].(string)
+			token := roadmapJSON(t, env.do(t, "POST", "/api/admin/v1/posts/"+id+"/preview-token", nil), 200)
+			preview := "/api/v1/preview/" + tc.collection + "/" + tc.slug + "?token=" + url.QueryEscape(token["token"].(string))
+			env.publishPost(t, id, time.Now().Add(-time.Minute))
+
+			for _, path := range []string{"/api/v1/" + tc.collection + "/" + tc.slug, preview} {
+				data := dataObj(t, roadmapJSON(t, env.do(t, "GET", path, nil), 200))
+				image, _ := data["cover_image"].(map[string]any)
+				seo := data["seo"].(map[string]any)
+				if image["url"] != tc.wantCover || seo["og_image_url"] != tc.wantOG {
+					t.Fatalf("%s returned cover %v and OG %v, want %v and %v", path, image["url"], seo["og_image_url"], tc.wantCover, tc.wantOG)
+				}
+			}
+		})
 	}
 }
 

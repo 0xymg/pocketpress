@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-//go:embed *.sql
+//go:embed *.sql postgresql/*.sql mysql/*.sql
 var files embed.FS
 
 // Migration is one embedded schema migration: a version identifier plus
@@ -27,6 +27,27 @@ type Migration struct {
 	Version string
 	Up      string
 	Down    string
+}
+
+// External returns the forward migrations for a network database.
+func External(engine string) ([]Migration, error) {
+	names, err := fs.Glob(files, engine+"/*.up.sql")
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	var all []Migration
+	for _, name := range names {
+		script, err := files.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, Migration{
+			Version: strings.TrimSuffix(strings.TrimPrefix(name, engine+"/"), ".up.sql"),
+			Up:      string(script),
+		})
+	}
+	return all, nil
 }
 
 // All returns every embedded migration, sorted by ascending version. Each

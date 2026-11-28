@@ -22,7 +22,7 @@ import {
 } from '@hugeicons/core-free-icons';
 import type { NavKey } from '$lib/nav';
 
-export const NAV_ICONS: Record<NavKey, IconSvgElement> = {
+export const NAV_ICONS: Partial<Record<NavKey, IconSvgElement>> = {
 	dashboard: DashboardSquare01Icon,
 	posts: File01Icon,
 	calendar: Calendar03Icon,

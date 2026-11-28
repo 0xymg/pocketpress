@@ -30,6 +30,11 @@ type RateLimiter struct {
 	now func() time.Time
 }
 
+// NewAuthAttemptLimiter uses the shared policy for logins and current-password checks.
+func NewAuthAttemptLimiter() *RateLimiter {
+	return NewRateLimiter(5, time.Minute)
+}
+
 // NewRateLimiter builds a limiter allowing `limit` events per `window` per key.
 // A non-positive limit is clamped to 1 and a non-positive window to one minute.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -187,11 +192,9 @@ func ipInNets(ip net.IP, nets []*net.IPNet) bool {
 	return false
 }
 
-// LoginRateLimit returns middleware that throttles POST /api/admin/v1/auth/login
-// and POST /api/admin/v1/setup per client IP through limiter. Exceeding the
-// limit returns the standard 429 "rate_limited" envelope with a Retry-After
-// header; a 2xx response (a genuine login/setup) resets that IP's bucket. Every
-// other request passes through untouched. A nil limiter disables throttling.
+// LoginRateLimit throttles failed login/setup attempts per client IP and
+// applies independent limits to public invitation lookup and acceptance.
+// A 2xx response resets its own bucket. A nil limiter disables throttling.
 func LoginRateLimit(limiter *RateLimiter, trusted []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -201,14 +204,11 @@ func LoginRateLimit(limiter *RateLimiter, trusted []*net.IPNet) func(http.Handle
 			}
 
 			key := ClientIP(r, trusted)
-			allowed, retryAfter := limiter.Allow(key)
-			if !allowed {
-				secs := int(math.Ceil(retryAfter.Seconds()))
-				if secs < 1 {
-					secs = 1
-				}
-				w.Header().Set("Retry-After", strconv.Itoa(secs))
-				WriteError(w, http.StatusTooManyRequests, "rate_limited", "Too many attempts. Try again shortly.")
+			// Invitations cannot consume or reset login attempts for the same IP.
+			if strings.HasPrefix(r.URL.Path, "/api/admin/v1/invitations/") {
+				key = r.URL.Path + ":" + key
+			}
+			if !limiter.AllowRequest(w, key) {
 				return
 			}
 
@@ -221,14 +221,25 @@ func LoginRateLimit(limiter *RateLimiter, trusted []*net.IPNet) func(http.Handle
 	}
 }
 
-// isRateLimitedAuthPath reports whether r targets one of the two rate-limited
+// AllowRequest records an attempt and writes the standard retry response when throttled.
+func (rl *RateLimiter) AllowRequest(w http.ResponseWriter, key string) bool {
+	allowed, retryAfter := rl.Allow(key)
+	if allowed {
+		return true
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(retryAfter.Seconds())))))
+	WriteError(w, http.StatusTooManyRequests, "rate_limited", "Too many attempts. Try again shortly.")
+	return false
+}
+
+// isRateLimitedAuthPath reports whether r targets one of the rate-limited
 // authentication endpoints.
 func isRateLimitedAuthPath(r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/admin/v1/auth/login", "/api/admin/v1/setup":
+	case "/api/admin/v1/auth/login", "/api/admin/v1/setup", "/api/admin/v1/invitations/lookup", "/api/admin/v1/invitations/accept":
 		return true
 	default:
 		return false

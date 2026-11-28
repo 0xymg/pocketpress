@@ -22,7 +22,7 @@ type MarkdownImportItem struct {
 	Markdown string
 }
 
-// MarkdownImportResult is the per-document outcome of ImportMarkdown.
+// MarkdownImportResult is the per-document outcome of ImportMarkdownBatch.
 type MarkdownImportResult struct {
 	Filename string
 	Post     *Post
@@ -30,7 +30,7 @@ type MarkdownImportResult struct {
 	Message  string // non-validation failure message (safe for clients)
 }
 
-// ImportMarkdown parses Markdown documents (optional YAML frontmatter),
+// ImportMarkdownBatch parses Markdown documents (optional YAML frontmatter),
 // converts each body to Lexical content_json + HTML, resolves/creates
 // categories and tags by name, and creates posts. Each document is
 // processed independently — one failure does not roll back earlier
@@ -40,7 +40,7 @@ type MarkdownImportResult struct {
 // a published_at/date) creates a draft then publishes it so webhooks fire;
 // an explicit published_at/date is then written onto the post. "scheduled" /
 // "archived" are rejected per document.
-func (s *Service) ImportMarkdown(ctx context.Context, items []MarkdownImportItem, currentUserID string) ([]MarkdownImportResult, error) {
+func (s *Service) ImportMarkdownBatch(ctx context.Context, items []MarkdownImportItem, currentUserID string) ([]MarkdownImportResult, error) {
 	if len(items) == 0 {
 		return nil, &ValidationError{Fields: map[string]string{"documents": "At least one Markdown document is required."}}
 	}

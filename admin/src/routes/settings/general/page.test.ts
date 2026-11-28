@@ -1,19 +1,15 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { auth } from '$lib/auth.svelte';
 import Page from './+page.svelte';
+import ApiPage from '../api/+page.svelte';
 
 const OWNER = {
 	id: 'owner-1',
 	name: 'Ada Lovelace',
 	email: 'ada@example.com',
 	role: 'owner' as const,
-	slug: 'ada-lovelace',
-	bio: '',
-	website: '',
-	location: '',
-	avatar: '',
 	active: true,
 	last_login_at: null,
 	created_at: '2024-01-01T00:00:00Z'
@@ -24,11 +20,6 @@ const EDITOR = {
 	name: 'Grace Hopper',
 	email: 'grace@example.com',
 	role: 'editor' as const,
-	slug: 'ada-lovelace',
-	bio: '',
-	website: '',
-	location: '',
-	avatar: '',
 	active: true,
 	last_login_at: null,
 	created_at: '2024-01-01T00:00:00Z'
@@ -39,14 +30,13 @@ const SETTINGS = {
 	site_url: 'https://example.com',
 	admin_title: 'PocketPress Admin',
 	locale: 'en',
-	available_locales: ['en'],
 	timezone: 'UTC',
 	default_author: null,
 	cors_origins: ['https://example.com', 'https://www.example.com'],
 	public_api_enabled: true,
 	preview_url_template: 'https://example.com/api/preview?token={token}&slug={slug}',
-	webhook_user_agent: 'PocketPress/0.1.0',
-	require_review_before_publish: false
+	post_url_template: null,
+	webhook_user_agent: 'PocketPress/0.1.0'
 };
 
 function jsonResponse(status: number, ok: boolean, body: unknown) {
@@ -70,6 +60,38 @@ describe('General settings page', () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
 		auth.user = null;
+		auth.branding = { title: '', logo: null };
+	});
+
+	it('changes and restores the admin logo through the media picker', async () => {
+		auth.user = OWNER;
+		const logo = { id: 'logo-1', url: '/api/files/logo-1/brand.png' };
+		const fetchMock = routedFetch({
+			'GET /api/admin/v1/settings': () => jsonResponse(200, true, { settings: SETTINGS }),
+			'GET /api/admin/v1/media-folders': () => jsonResponse(200, true, { folders: [] }),
+			'GET /api/admin/v1/media?page=1&per_page=40&folder_id=': () => jsonResponse(200, true, {
+				media: [{ ...logo, filename: 'brand.png', alt: '', mime: 'image/png', width: 100, height: 30, size: 1000 }],
+				meta: { page: 1, per_page: 40, total_items: 1, total_pages: 1 }
+			}),
+			'PUT /api/admin/v1/settings/branding': vi.fn()
+				.mockReturnValueOnce(jsonResponse(200, true, { branding: { title: SETTINGS.admin_title, logo } }))
+				.mockReturnValueOnce(jsonResponse(200, true, { branding: { title: SETTINGS.admin_title, logo: null } }))
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Choose logo' }));
+		await fireEvent.click(await screen.findByText('brand.png'));
+		expect(await screen.findByText('Admin logo updated.')).toBeInTheDocument();
+		expect(auth.branding.logo).toEqual(logo);
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore default logo' }));
+		expect(await screen.findByText('Default logo restored.')).toBeInTheDocument();
+		expect(auth.branding.logo).toBeNull();
+		const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT');
+		expect(writes.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+			{ logo_id: logo.id },
+			{ logo_id: null }
+		]);
 	});
 
 	it('loads and renders settings for an owner', async () => {
@@ -91,16 +113,24 @@ describe('General settings page', () => {
 		expect((screen.getByLabelText('Site URL') as HTMLInputElement).value).toBe(
 			'https://example.com'
 		);
-		expect((screen.getByLabelText('Default locale') as HTMLInputElement).value).toBe('en');
-		expect((screen.getByLabelText('Available locales') as HTMLTextAreaElement).value).toBe('en');
-		expect((screen.getByLabelText(/CORS origins/) as HTMLTextAreaElement).value).toBe(
-			'https://example.com\nhttps://www.example.com'
-		);
-		expect((screen.getByLabelText('Public API enabled') as HTMLInputElement).checked).toBe(true);
-		// The exact placeholder/example string documented for {token}/{slug}.
-		expect(
-			screen.getByText('https://example.com/api/preview?token={token}&slug={slug}')
-		).toBeInTheDocument();
+		expect((screen.getByLabelText('Locale') as HTMLInputElement).value).toBe('en');
+		expect(screen.getByRole('button', { name: 'Timezone' })).toHaveTextContent('UTC');
+		expect(screen.queryByRole('checkbox', { name: 'Public API enabled' })).not.toBeInTheDocument();
+	});
+
+	it('shows the public content endpoints and preview template in API settings', async () => {
+		auth.user = OWNER;
+		vi.stubGlobal('fetch', routedFetch({
+			'GET /api/admin/v1/settings': () => jsonResponse(200, true, { settings: SETTINGS })
+		}));
+		render(ApiPage);
+
+		expect(await screen.findByRole('checkbox', { name: 'Public API enabled' })).toBeChecked();
+		expect(screen.getByRole('link', { name: 'Posts JSON' })).toHaveAttribute('href', '/api/v1/posts');
+		expect(screen.getByRole('link', { name: 'Pages JSON' })).toHaveAttribute('href', '/api/v1/pages');
+		expect(screen.getByLabelText('CORS origins')).toHaveValue('https://example.com\nhttps://www.example.com');
+		expect(screen.getByText('https://example.com/api/preview?token={token}&slug={slug}')).toBeInTheDocument();
+		expect(screen.queryByLabelText('Site name')).not.toBeInTheDocument();
 	});
 
 	it('blocks editors with a friendly no-access state and never calls the settings API', async () => {
@@ -123,7 +153,7 @@ describe('General settings page', () => {
 		const fetchMock = routedFetch({
 			'GET /api/admin/v1/settings': () => jsonResponse(200, true, { settings: SETTINGS }),
 			'PATCH /api/admin/v1/settings': () =>
-				jsonResponse(200, true, { settings: { ...SETTINGS, site_name: 'New Name' } })
+				jsonResponse(200, true, { settings: { ...SETTINGS, site_name: 'New Name', admin_title: 'New Admin Title' } })
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
@@ -135,7 +165,13 @@ describe('General settings page', () => {
 			);
 		});
 
-		await fireEvent.input(screen.getByLabelText('Site name'), { target: { value: 'New Name' } });
+		const branding = within(screen.getByRole('region', { name: 'Admin branding' }));
+		const title = branding.getByRole<HTMLInputElement>('textbox', { name: 'Admin title' });
+		const siteName = screen.getByRole<HTMLInputElement>('textbox', { name: 'Site name' });
+		expect(title).toHaveValue(SETTINGS.admin_title);
+		expect(title.form).toBe(siteName.form);
+		await fireEvent.input(title, { target: { value: 'New Admin Title' } });
+		await fireEvent.input(siteName, { target: { value: 'New Name' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
 		await waitFor(() => {
@@ -147,7 +183,8 @@ describe('General settings page', () => {
 		);
 		expect(patchCall).toBeDefined();
 		const body = JSON.parse(String((patchCall?.[1] as RequestInit).body));
-		expect(body).toEqual({ site_name: 'New Name' });
+		expect(body).toEqual({ site_name: 'New Name', admin_title: 'New Admin Title' });
+		expect(auth.adminTitle).toBe('New Admin Title');
 	});
 
 	it('sends cors_origins as a diffed array, one origin per textarea line', async () => {
@@ -161,7 +198,7 @@ describe('General settings page', () => {
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
-		render(Page);
+		render(ApiPage);
 
 		await waitFor(() => {
 			expect((screen.getByLabelText(/CORS origins/) as HTMLTextAreaElement).value).toContain(
@@ -183,6 +220,28 @@ describe('General settings page', () => {
 		);
 		const body = JSON.parse(String((patchCall?.[1] as RequestInit).body));
 		expect(body).toEqual({ cors_origins: ['https://example.com'] });
+	});
+
+	it('saves a post URL template and reveals feed and sitemap links', async () => {
+		auth.user = OWNER;
+		const template = 'https://example.com/articles/{slug}';
+		const fetchMock = routedFetch({
+			'GET /api/admin/v1/settings': () => jsonResponse(200, true, { settings: SETTINGS }),
+			'PATCH /api/admin/v1/settings': () => jsonResponse(200, true, {
+				settings: { ...SETTINGS, post_url_template: template }
+			})
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(ApiPage);
+		await waitFor(() => expect(screen.getByLabelText('Post URL template')).toBeInTheDocument());
+		expect(screen.queryByRole('link', { name: 'RSS feed' })).not.toBeInTheDocument();
+		await fireEvent.input(screen.getByLabelText('Post URL template'), { target: { value: template } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(screen.getByRole('link', { name: 'RSS feed' })).toHaveAttribute('href', '/api/v1/feed.xml'));
+		expect(screen.getByRole('link', { name: 'Atom feed' })).toHaveAttribute('href', '/api/v1/atom.xml');
+		expect(screen.getByRole('link', { name: 'Sitemap' })).toHaveAttribute('href', '/api/v1/sitemap.xml');
+		const patchCall = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === 'PATCH');
+		expect(JSON.parse(String((patchCall?.[1] as RequestInit).body))).toEqual({ post_url_template: template });
 	});
 
 	it('renders per-field validation_failed errors from the server', async () => {

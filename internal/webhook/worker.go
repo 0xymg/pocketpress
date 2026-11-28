@@ -20,9 +20,6 @@ const (
 	// is blank.
 	defaultUserAgent = "PocketPress/0.1.0"
 
-	// deliveryTimeout bounds a single delivery HTTP request.
-	deliveryTimeout = 10 * time.Second
-
 	// maxResponseBodyBytes caps how much of a receiver's response body is
 	// stored (truncated to ~1 KB).
 	maxResponseBodyBytes = 1024
@@ -68,13 +65,6 @@ type Worker struct {
 	now      func() time.Time
 }
 
-// NewDeliveryClient builds the HTTP client the delivery Worker uses: a
-// 10s-timeout client whose transport carries the production SSRF dial guard (in
-// production) or a plain dialer (in development, so local receivers work).
-func NewDeliveryClient(production bool) *http.Client {
-	return &http.Client{Transport: newDeliveryTransport(production, nil), Timeout: deliveryTimeout}
-}
-
 // NewWorker builds a Worker. client is the delivery HTTP client (its transport
 // carries the production SSRF dial guard, if any); its per-request timeout is
 // set here. logger may be nil.
@@ -83,13 +73,17 @@ func NewWorker(db *sql.DB, cipher *Cipher, client *http.Client, logger *slog.Log
 		logger = slog.New(slog.DiscardHandler)
 	}
 	if client == nil {
-		client = &http.Client{}
+		client = NewDeliveryClient(false)
 	}
-	client.Timeout = deliveryTimeout
+	// Copy the client's configuration rather than mutating a shared client.
+	// Keep redirects disabled even when a caller supplies its own transport.
+	deliveryClient := *client
+	deliveryClient.Timeout = deliveryTimeout
+	deliveryClient.CheckRedirect = stopDeliveryRedirect
 	return &Worker{
 		db:       db,
 		cipher:   cipher,
-		client:   client,
+		client:   &deliveryClient,
 		logger:   logger,
 		interval: workerInterval,
 		schedule: DefaultSchedule(),

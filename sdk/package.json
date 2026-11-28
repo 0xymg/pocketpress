@@ -22,7 +22,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "vitest run",
+    "test": "vitest run && npm run build && node --test test/client.test.mjs",
     "test:watch": "vitest",
     "lint": "tsc -p tsconfig.json --noEmit",
     "prepublishOnly": "npm run build"

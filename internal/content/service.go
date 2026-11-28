@@ -151,7 +151,7 @@ func (s *Service) UpdateCategory(ctx context.Context, id string, patch CategoryP
 		}
 	}
 
-	slug, err := s.resolveUpdatedSlug(ctx, patch.Slug, existing.Slug, id, fields, store.CategorySlugExists)
+	slug, err := resolveUpdatedSlug(ctx, s.db, patch.Slug, existing.Slug, id, fields, store.CategorySlugExists)
 	if err != nil {
 		return store.Category{}, err
 	}
@@ -232,7 +232,7 @@ func (s *Service) UpdateTag(ctx context.Context, id string, patch TagPatch) (sto
 		}
 	}
 
-	slug, err := s.resolveUpdatedSlug(ctx, patch.Slug, existing.Slug, id, fields, store.TagSlugExists)
+	slug, err := resolveUpdatedSlug(ctx, s.db, patch.Slug, existing.Slug, id, fields, store.TagSlugExists)
 	if err != nil {
 		return store.Tag{}, err
 	}
@@ -256,9 +256,8 @@ func (s *Service) DeleteTag(ctx context.Context, id string) error {
 // Authors
 // ---------------------------------------------------------------------------
 
-// ListAuthors returns every active user's public author projection, for the
-// admin author selector and the public authors list. Email and role are
-// deliberately not exposed here.
+// ListAuthors returns the id and name of every active user, for the admin
+// author selector. Email and role are deliberately not exposed here.
 func (s *Service) ListAuthors(ctx context.Context) ([]Author, error) {
 	users, err := store.ListUsers(ctx, s.db)
 	if err != nil {
@@ -273,6 +272,10 @@ func (s *Service) ListAuthors(ctx context.Context) ([]Author, error) {
 	}
 	return authors, nil
 }
+
+// ---------------------------------------------------------------------------
+// Posts
+// ---------------------------------------------------------------------------
 
 // GetAuthorBySlug returns the public author projection for an active user
 // with the given slug. Inactive or unknown slugs return store.ErrNotFound.
@@ -335,12 +338,13 @@ func (s *Service) toAuthor(ctx context.Context, u store.User) Author {
 // PostListQuery is the resolved (already clamped/normalized by the handler)
 // query for ListPosts.
 type PostListQuery struct {
+	Locale       string
+	ReviewStatus string
+	Kind         string
 	Page         int
 	PerPage      int
 	Status       string
 	CategoryID   string
-	Locale       string
-	ReviewStatus string
 	Search       string
 	// Sort selects the column to order by. The zero value (PostSortUpdatedAt)
 	// preserves the admin list's long-standing default.
@@ -360,10 +364,11 @@ type PostListResult struct {
 // ListPosts returns one page of posts matching q, hydrated with their
 // author, categories and tags.
 func (s *Service) ListPosts(ctx context.Context, q PostListQuery) (PostListResult, error) {
-	filter := store.PostFilter{
-		Status: q.Status, CategoryID: q.CategoryID, Locale: q.Locale,
-		ReviewStatus: q.ReviewStatus, Search: q.Search,
+	kind := q.Kind
+	if kind == "" {
+		kind = store.PostKindPost
 	}
+	filter := store.PostFilter{Kind: kind, Status: q.Status, CategoryID: q.CategoryID, Search: q.Search, TitleSubstring: true, Locale: q.Locale, ReviewStatus: q.ReviewStatus}
 
 	total, err := store.CountPosts(ctx, s.db, filter)
 	if err != nil {
@@ -376,10 +381,10 @@ func (s *Service) ListPosts(ctx context.Context, q PostListQuery) (PostListResul
 		return PostListResult{}, err
 	}
 
-	authorCache := map[string]Author{}
+	authorCache := map[string]store.User{}
 	posts := make([]Post, 0, len(rows))
 	for _, row := range rows {
-		p, err := s.hydrate(ctx, row, authorCache)
+		p, err := hydratePost(ctx, s.db, row, authorCache)
 		if err != nil {
 			return PostListResult{}, err
 		}
@@ -411,6 +416,12 @@ func (s *Service) GetPost(ctx context.Context, id string) (Post, error) {
 // transaction.
 func (s *Service) CreatePost(ctx context.Context, in PostCreateInput) (Post, error) {
 	fields := fieldErrors{}
+	if in.Kind != "" && in.Kind != store.PostKindPost && in.Kind != store.PostKindPage {
+		fields.set("kind", "Choose post or page.")
+	}
+	if in.Kind == store.PostKindPage {
+		validatePageOptions(fields, len(in.CategoryIDs) > 0, len(in.TagIDs) > 0, in.Featured)
+	}
 
 	title := strings.TrimSpace(in.Title)
 	switch {
@@ -440,32 +451,31 @@ func (s *Service) CreatePost(ctx context.Context, in PostCreateInput) (Post, err
 	if author == "" {
 		author = in.CurrentUserID
 	}
-	if err := s.checkAuthor(ctx, author, fields); err != nil {
+	if err := checkAuthor(ctx, s.db, author, fields); err != nil {
 		return Post{}, err
 	}
-	if err := s.checkCategories(ctx, in.CategoryIDs, fields); err != nil {
+	if err := checkCategories(ctx, s.db, in.CategoryIDs, fields); err != nil {
 		return Post{}, err
 	}
-	if err := s.checkTags(ctx, in.TagIDs, fields); err != nil {
+	if err := checkTags(ctx, s.db, in.TagIDs, fields); err != nil {
 		return Post{}, err
 	}
 
 	coverImage := strings.TrimSpace(in.CoverImage)
-	if err := s.checkMedia(ctx, coverImage, "cover_image", fields); err != nil {
+	if err := checkMedia(ctx, s.db, coverImage, "cover_image", fields); err != nil {
 		return Post{}, err
 	}
 	ogImage := strings.TrimSpace(in.OGImage)
-	if err := s.checkMedia(ctx, ogImage, "og_image", fields); err != nil {
+	if err := checkMedia(ctx, s.db, ogImage, "og_image", fields); err != nil {
 		return Post{}, err
 	}
 
 	contentJSON, contentHTML, contentText := resolveContent(in.ContentJSON, in.ContentHTML, fields)
 
-	locale, translationGroup, err := s.resolveCreateLocale(ctx, in.Locale, in.TranslateOf, fields)
+	locale, group, err := s.resolveCreateLocale(ctx, in.Locale, in.TranslateOf, fields)
 	if err != nil {
 		return Post{}, err
 	}
-
 	metadata, metaErr := NormalizeMetadata([]byte(in.Metadata))
 	if metaErr != "" {
 		fields.set("metadata", metaErr)
@@ -477,60 +487,40 @@ func (s *Service) CreatePost(ctx context.Context, in PostCreateInput) (Post, err
 
 	var newID string
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		// When linking to a standalone post, assign a fresh group id to both.
-		group := translationGroup
 		if in.TranslateOf != "" && group == "" {
-			groupID, err := store.NewID()
+			var err error
+			group, err = store.NewID()
 			if err != nil {
 				return err
 			}
-			group = groupID
 			if err := store.SetPostTranslationGroup(ctx, tx, in.TranslateOf, group); err != nil {
 				return err
 			}
 		}
-
-		p, err := store.CreatePost(ctx, tx, store.NewPost{
-			Title:            title,
-			Slug:             slug,
-			Excerpt:          excerpt,
-			ContentJSON:      contentJSON,
-			ContentHTML:      contentHTML,
-			ContentText:      contentText,
-			CoverImage:       coverImage,
-			Status:           status,
-			Author:           author,
-			Featured:         in.Featured,
-			SEOTitle:         seoTitle,
-			SEODescription:   seoDesc,
-			CanonicalURL:     canonicalURL,
-			OGImage:          ogImage,
-			Locale:           locale,
-			TranslationGroup: group,
-			Metadata:         metadata,
-		})
+		p, err := s.insertPostTx(ctx, tx, store.NewPost{
+			Locale: locale, TranslationGroup: group, Metadata: metadata,
+			Kind:           in.Kind,
+			Title:          title,
+			Slug:           slug,
+			Excerpt:        excerpt,
+			ContentJSON:    contentJSON,
+			ContentHTML:    contentHTML,
+			ContentText:    contentText,
+			CoverImage:     coverImage,
+			Status:         status,
+			Author:         author,
+			Featured:       in.Featured,
+			SEOTitle:       seoTitle,
+			SEODescription: seoDesc,
+			NoIndex:        in.NoIndex,
+			CanonicalURL:   canonicalURL,
+			OGImage:        ogImage,
+		}, in.CustomFields, in.CategoryIDs, in.TagIDs, in.CurrentUserID)
 		if err != nil {
 			return err
 		}
 		newID = p.ID
-		if err := store.SetPostCategories(ctx, tx, p.ID, in.CategoryIDs); err != nil {
-			return err
-		}
-		if err := store.SetPostTags(ctx, tx, p.ID, in.TagIDs); err != nil {
-			return err
-		}
-		if _, err := store.CreateRevision(ctx, tx, store.NewRevision{
-			PostID:      p.ID,
-			Title:       title,
-			Excerpt:     excerpt,
-			ContentJSON: contentJSON,
-			ContentHTML: contentHTML,
-			EditorID:    in.CurrentUserID,
-		}); err != nil {
-			return err
-		}
-		_, err = store.PruneRevisions(ctx, tx, p.ID, maxRevisionsPerPost)
-		return err
+		return recordAgentActivity(ctx, tx, p.ID, "created")
 	})
 	if err != nil {
 		return Post{}, err
@@ -540,15 +530,113 @@ func (s *Service) CreatePost(ctx context.Context, in PostCreateInput) (Post, err
 	return s.loadPost(ctx, newID)
 }
 
+func validatePageOptions(fields fieldErrors, categories, tags, featured bool) {
+	if categories {
+		fields.set("categories", "Categories are only available on posts.")
+	}
+	if tags {
+		fields.set("tags", "Tags are only available on posts.")
+	}
+	if featured {
+		fields.set("featured", "Only posts can be featured.")
+	}
+}
+
 // UpdatePost applies a partial update, running the revision logic. Returns
 // store.ErrNotFound for an unknown id and a *ValidationError on validation
 // failure.
 func (s *Service) UpdatePost(ctx context.Context, id string, in PostUpdateInput) (Post, error) {
-	existing, err := store.GetPostByID(ctx, s.db, id)
+	var p Post
+	var previous *PostTaxonomy
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// Merge partial changes with the entry at write time so concurrent
+		// agent and editor updates preserve each other's untouched fields.
+		current, err := store.GetPostByID(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if in.ExpectedStatus != nil && *in.ExpectedStatus != current.Status {
+			return ErrPostStatusChanged
+		}
+		if in.DraftOnly && current.Status != store.PostStatusDraft {
+			return ErrDraftOnly
+		}
+		update, err := validatePostUpdate(ctx, tx, current, in)
+		if err != nil {
+			return err
+		}
+		custom, err := reconcileCustomFields(ctx, tx, current.Kind, current.CustomFields, in.CustomFields,
+			current.Status == store.PostStatusPublished || current.Status == store.PostStatusScheduled)
+		if err != nil {
+			return err
+		}
+		if current.Status == store.PostStatusPublished && (in.CategoryIDs != nil || in.TagIDs != nil) {
+			categories, err := store.GetPostCategories(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			tags, err := store.GetPostTags(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			previous = &PostTaxonomy{Slug: current.Slug, Categories: categories, Tags: tags}
+		}
+		if current.Status == store.PostStatusPublished && current.Kind == store.PostKindPage && previous == nil {
+			previous = &PostTaxonomy{Slug: current.Slug}
+		}
+		update.CustomFields = custom
+		if in.TranslateOf != nil && strings.TrimSpace(*in.TranslateOf) != "" && update.TranslationGroup == "" {
+			group, err := store.NewID()
+			if err != nil {
+				return err
+			}
+			if err := store.SetPostTranslationGroup(ctx, tx, strings.TrimSpace(*in.TranslateOf), group); err != nil {
+				return err
+			}
+			update.TranslationGroup = group
+		}
+		if err := store.UpdatePost(ctx, tx, id, update); err != nil {
+			return err
+		}
+		if in.CategoryIDs != nil {
+			if err := store.SetPostCategories(ctx, tx, id, *in.CategoryIDs); err != nil {
+				return err
+			}
+		}
+		if in.TagIDs != nil {
+			if err := store.SetPostTags(ctx, tx, id, *in.TagIDs); err != nil {
+				return err
+			}
+		}
+		if err := s.maybeCreateRevision(ctx, tx, id, update.Title, update.Excerpt, update.ContentJSON, update.ContentHTML, custom, in.CurrentUserID); err != nil {
+			return err
+		}
+		row, err := store.GetPostByID(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		p, err = hydratePost(ctx, tx, row, nil)
+		if err != nil {
+			return err
+		}
+		return recordAgentActivity(ctx, tx, id, "updated")
+	})
 	if err != nil {
 		return Post{}, err
 	}
 
+	s.logger.Info("post updated", slog.String("post_id", id))
+	// A live (published) post's content changed — let the frontend know so it
+	// can rebuild. Draft/scheduled/archived edits are not publicly visible, so
+	// they fire nothing.
+	if p.Row.Status == store.PostStatusPublished {
+		s.events.PostUpdated(ctx, &p, previous)
+	}
+	return p, nil
+}
+
+func validatePostUpdate(ctx context.Context, db store.DBTX, existing store.Post, in PostUpdateInput) (store.PostUpdate, error) {
+	id := existing.ID
 	fields := fieldErrors{}
 
 	title := existing.Title
@@ -562,9 +650,9 @@ func (s *Service) UpdatePost(ctx context.Context, id string, in PostUpdateInput)
 		}
 	}
 
-	slug, err := s.resolveUpdatedSlug(ctx, in.Slug, existing.Slug, id, fields, store.PostSlugExists)
+	slug, err := resolveUpdatedSlug(ctx, db, in.Slug, existing.Slug, id, fields, store.PostSlugExists)
 	if err != nil {
-		return Post{}, err
+		return store.PostUpdate{}, err
 	}
 
 	excerpt := existing.Excerpt
@@ -578,6 +666,10 @@ func (s *Service) UpdatePost(ctx context.Context, id string, in PostUpdateInput)
 	seoDesc := existing.SEODescription
 	if in.SEODescription != nil {
 		seoDesc = strings.TrimSpace(*in.SEODescription)
+	}
+	noIndex := existing.NoIndex
+	if in.NoIndex != nil {
+		noIndex = *in.NoIndex
 	}
 	canonicalURL := existing.CanonicalURL
 	if in.CanonicalURL != nil {
@@ -598,136 +690,90 @@ func (s *Service) UpdatePost(ctx context.Context, id string, in PostUpdateInput)
 	}
 	contentJSON, contentHTML, contentText := resolveContent(rawJSON, rawHTML, fields)
 
-	// A normal update never changes status: the publish/unpublish/schedule/
-	// archive operations own every status transition (and the published_at /
-	// scheduled_for columns that go with it). Saving a published post keeps
-	// it published — that is how the editor's "Save" works on live content.
-	// The request's status field, if any, is ignored here.
-	status := existing.Status
-
 	author := existing.Author
 	if in.AuthorID != nil {
 		author = strings.TrimSpace(*in.AuthorID)
 		if author == "" {
 			fields.set("author", "Unknown author.")
-		} else if err := s.checkAuthor(ctx, author, fields); err != nil {
-			return Post{}, err
+		} else if err := checkAuthor(ctx, db, author, fields); err != nil {
+			return store.PostUpdate{}, err
 		}
 	}
 
+	if existing.Kind == store.PostKindPage {
+		validatePageOptions(fields,
+			in.CategoryIDs != nil && len(*in.CategoryIDs) > 0,
+			in.TagIDs != nil && len(*in.TagIDs) > 0,
+			in.Featured != nil && *in.Featured,
+		)
+	}
 	featured := existing.Featured
 	if in.Featured != nil {
 		featured = *in.Featured
 	}
 
 	if in.CategoryIDs != nil {
-		if err := s.checkCategories(ctx, *in.CategoryIDs, fields); err != nil {
-			return Post{}, err
+		if err := checkCategories(ctx, db, *in.CategoryIDs, fields); err != nil {
+			return store.PostUpdate{}, err
 		}
 	}
 	if in.TagIDs != nil {
-		if err := s.checkTags(ctx, *in.TagIDs, fields); err != nil {
-			return Post{}, err
+		if err := checkTags(ctx, db, *in.TagIDs, fields); err != nil {
+			return store.PostUpdate{}, err
 		}
 	}
 
 	coverImage := existing.CoverImage
 	if in.CoverImage != nil {
 		coverImage = strings.TrimSpace(*in.CoverImage)
-		if err := s.checkMedia(ctx, coverImage, "cover_image", fields); err != nil {
-			return Post{}, err
+		if err := checkMedia(ctx, db, coverImage, "cover_image", fields); err != nil {
+			return store.PostUpdate{}, err
 		}
 	}
 	ogImage := existing.OGImage
 	if in.OGImage != nil {
 		ogImage = strings.TrimSpace(*in.OGImage)
-		if err := s.checkMedia(ctx, ogImage, "og_image", fields); err != nil {
-			return Post{}, err
+		if err := checkMedia(ctx, db, ogImage, "og_image", fields); err != nil {
+			return store.PostUpdate{}, err
 		}
 	}
 
-	locale, translationGroup, err := s.resolveUpdateLocale(ctx, existing, in.Locale, in.TranslateOf, fields)
+	locale, group, err := resolveUpdateLocale(ctx, db, existing, in.Locale, in.TranslateOf, fields)
 	if err != nil {
-		return Post{}, err
+		return store.PostUpdate{}, err
 	}
-
 	metadata := MetadataOrEmpty(existing.Metadata)
 	if in.Metadata != nil {
-		normalized, metaErr := NormalizeMetadata([]byte(*in.Metadata))
-		if metaErr != "" {
-			fields.set("metadata", metaErr)
+		normalized, message := NormalizeMetadata([]byte(*in.Metadata))
+		if message != "" {
+			fields.set("metadata", message)
 		} else {
 			metadata = normalized
 		}
 	}
 
 	if err := fields.orNil(); err != nil {
-		return Post{}, err
+		return store.PostUpdate{}, err
 	}
 
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		group := translationGroup
-		if in.TranslateOf != nil && strings.TrimSpace(*in.TranslateOf) != "" && group == "" {
-			// Link to a standalone target: mint a shared group for both.
-			groupID, err := store.NewID()
-			if err != nil {
-				return err
-			}
-			group = groupID
-			if err := store.SetPostTranslationGroup(ctx, tx, strings.TrimSpace(*in.TranslateOf), group); err != nil {
-				return err
-			}
-		}
-
-		if err := store.UpdatePost(ctx, tx, id, store.PostUpdate{
-			Title:            title,
-			Slug:             slug,
-			Excerpt:          excerpt,
-			ContentJSON:      contentJSON,
-			ContentHTML:      contentHTML,
-			ContentText:      contentText,
-			CoverImage:       coverImage,
-			Status:           status,
-			Author:           author,
-			Featured:         featured,
-			SEOTitle:         seoTitle,
-			SEODescription:   seoDesc,
-			CanonicalURL:     canonicalURL,
-			OGImage:          ogImage,
-			Locale:           locale,
-			TranslationGroup: group,
-			Metadata:         metadata,
-		}); err != nil {
-			return err
-		}
-		if in.CategoryIDs != nil {
-			if err := store.SetPostCategories(ctx, tx, id, *in.CategoryIDs); err != nil {
-				return err
-			}
-		}
-		if in.TagIDs != nil {
-			if err := store.SetPostTags(ctx, tx, id, *in.TagIDs); err != nil {
-				return err
-			}
-		}
-		return s.maybeCreateRevision(ctx, tx, id, title, excerpt, contentJSON, contentHTML, in.CurrentUserID)
-	})
-	if err != nil {
-		return Post{}, err
-	}
-
-	s.logger.Info("post updated", slog.String("post_id", id))
-	p, err := s.loadPost(ctx, id)
-	if err != nil {
-		return Post{}, err
-	}
-	// A live (published) post's content changed — let the frontend know so it
-	// can rebuild. Draft/scheduled/archived edits are not publicly visible, so
-	// they fire nothing.
-	if p.Row.Status == store.PostStatusPublished {
-		s.events.PostUpdated(ctx, &p)
-	}
-	return p, nil
+	return store.PostUpdate{
+		Locale: locale, TranslationGroup: group, Metadata: metadata,
+		Title:          title,
+		Slug:           slug,
+		Excerpt:        excerpt,
+		ContentJSON:    contentJSON,
+		ContentHTML:    contentHTML,
+		ContentText:    contentText,
+		CoverImage:     coverImage,
+		Status:         existing.Status,
+		Author:         author,
+		Featured:       featured,
+		SEOTitle:       seoTitle,
+		SEODescription: seoDesc,
+		NoIndex:        noIndex,
+		CanonicalURL:   canonicalURL,
+		OGImage:        ogImage,
+	}, nil
 }
 
 // DeletePost removes a post (revisions and joins cascade). Returns
@@ -780,48 +826,31 @@ func (s *Service) DuplicatePost(ctx context.Context, id, currentUserID string) (
 
 	var newID string
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		p, err := store.CreatePost(ctx, tx, store.NewPost{
-			Title:          title,
-			Slug:           slug,
-			Excerpt:        src.Excerpt,
-			ContentJSON:    src.ContentJSON,
-			ContentHTML:    src.ContentHTML,
-			ContentText:    src.ContentText,
-			CoverImage:     src.CoverImage,
-			Status:         store.PostStatusDraft,
-			Author:         src.Author,
+		p, err := s.insertPostTx(ctx, tx, store.NewPost{
+			Kind:         src.Kind,
+			CustomFields: src.CustomFields,
+			Title:        title,
+			Slug:         slug,
+			Excerpt:      src.Excerpt,
+			ContentJSON:  src.ContentJSON,
+			ContentHTML:  src.ContentHTML,
+			ContentText:  src.ContentText,
+			CoverImage:   src.CoverImage,
+			Status:       store.PostStatusDraft,
+			Author:       src.Author,
+			Locale:       src.Locale, Metadata: src.Metadata,
 			Featured:       src.Featured,
 			SEOTitle:       src.SEOTitle,
 			SEODescription: src.SEODescription,
+			NoIndex:        src.NoIndex,
 			CanonicalURL:   src.CanonicalURL,
 			OGImage:        src.OGImage,
-			Locale:         src.Locale,
-			// Duplicate stands alone — do not inherit the source translation group.
-			TranslationGroup: "",
-			Metadata:         MetadataOrEmpty(src.Metadata),
-		})
+		}, nil, catIDs, tagIDs, currentUserID)
 		if err != nil {
 			return err
 		}
 		newID = p.ID
-		if err := store.SetPostCategories(ctx, tx, p.ID, catIDs); err != nil {
-			return err
-		}
-		if err := store.SetPostTags(ctx, tx, p.ID, tagIDs); err != nil {
-			return err
-		}
-		if _, err := store.CreateRevision(ctx, tx, store.NewRevision{
-			PostID:      p.ID,
-			Title:       title,
-			Excerpt:     src.Excerpt,
-			ContentJSON: src.ContentJSON,
-			ContentHTML: src.ContentHTML,
-			EditorID:    currentUserID,
-		}); err != nil {
-			return err
-		}
-		_, err = store.PruneRevisions(ctx, tx, p.ID, maxRevisionsPerPost)
-		return err
+		return nil
 	})
 	if err != nil {
 		return Post{}, err
@@ -871,7 +900,7 @@ func (s *Service) resolveSlug(ctx context.Context, provided *string, source, exc
 // resolveUpdatedSlug computes the slug for an UPDATE: an absent slug keeps
 // the existing one; a provided slug is normalized and uniqueness-checked
 // (excluding the row itself).
-func (s *Service) resolveUpdatedSlug(ctx context.Context, provided *string, existingSlug, excludeID string, fields fieldErrors, exists slugExistsFunc) (string, error) {
+func resolveUpdatedSlug(ctx context.Context, db store.DBTX, provided *string, existingSlug, excludeID string, fields fieldErrors, exists slugExistsFunc) (string, error) {
 	if provided == nil {
 		return existingSlug, nil
 	}
@@ -883,7 +912,7 @@ func (s *Service) resolveUpdatedSlug(ctx context.Context, provided *string, exis
 	if candidate == existingSlug {
 		return candidate, nil
 	}
-	taken, err := exists(ctx, s.db, candidate, excludeID)
+	taken, err := exists(ctx, db, candidate, excludeID)
 	if err != nil {
 		return "", err
 	}
@@ -965,7 +994,7 @@ func (s *Service) resolveCreateLocale(ctx context.Context, rawLocale, translateO
 // resolveUpdateLocale applies optional locale / translate_of patches on top
 // of an existing post. translateOf nil leaves the group unchanged; pointer
 // to "" unlinks; pointer to an id joins that post's group.
-func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, rawLocale, translateOf *string, fields fieldErrors) (locale, group string, err error) {
+func resolveUpdateLocale(ctx context.Context, db store.DBTX, existing store.Post, rawLocale, translateOf *string, fields fieldErrors) (locale, group string, err error) {
 	locale = existing.Locale
 	if locale == "" {
 		locale = "en"
@@ -980,7 +1009,7 @@ func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, 
 		}
 		locale = normalized
 
-		settings, err := store.GetSettings(ctx, s.db)
+		settings, err := store.GetSettings(ctx, db)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return "", "", err
 		}
@@ -1002,7 +1031,7 @@ func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, 
 			fields.set("translate_of", "A post cannot be a translation of itself.")
 			return locale, group, nil
 		} else {
-			target, err := store.GetPostByID(ctx, s.db, targetID)
+			target, err := store.GetPostByID(ctx, db, targetID)
 			if errors.Is(err, store.ErrNotFound) {
 				fields.set("translate_of", "Unknown post to translate.")
 				return locale, group, nil
@@ -1022,7 +1051,7 @@ func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, 
 				checkGroup = ""
 			}
 			if checkGroup != "" {
-				taken, err := store.TranslationLocaleTaken(ctx, s.db, checkGroup, locale, existing.ID)
+				taken, err := store.TranslationLocaleTaken(ctx, db, checkGroup, locale, existing.ID)
 				if err != nil {
 					return "", "", err
 				}
@@ -1033,7 +1062,7 @@ func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, 
 			}
 		}
 	} else if group != "" {
-		taken, err := store.TranslationLocaleTaken(ctx, s.db, group, locale, existing.ID)
+		taken, err := store.TranslationLocaleTaken(ctx, db, group, locale, existing.ID)
 		if err != nil {
 			return "", "", err
 		}
@@ -1048,8 +1077,8 @@ func (s *Service) resolveUpdateLocale(ctx context.Context, existing store.Post, 
 
 // checkAuthor records an "author" field error if authorID is not an existing
 // user. A real DB failure is returned as an error.
-func (s *Service) checkAuthor(ctx context.Context, authorID string, fields fieldErrors) error {
-	_, err := store.GetUserByID(ctx, s.db, authorID)
+func checkAuthor(ctx context.Context, db store.DBTX, authorID string, fields fieldErrors) error {
+	_, err := store.GetUserByID(ctx, db, authorID)
 	if errors.Is(err, store.ErrNotFound) {
 		fields.set("author", "Unknown author.")
 		return nil
@@ -1059,12 +1088,12 @@ func (s *Service) checkAuthor(ctx context.Context, authorID string, fields field
 
 // checkCategories records a single "categories" field error if any id is not
 // an existing category.
-func (s *Service) checkCategories(ctx context.Context, ids []string, fields fieldErrors) error {
+func checkCategories(ctx context.Context, db store.DBTX, ids []string, fields fieldErrors) error {
 	for _, id := range ids {
 		if fields.has("categories") {
 			return nil
 		}
-		_, err := store.GetCategoryByID(ctx, s.db, id)
+		_, err := store.GetCategoryByID(ctx, db, id)
 		if errors.Is(err, store.ErrNotFound) {
 			fields.set("categories", "Unknown category.")
 			return nil
@@ -1078,12 +1107,12 @@ func (s *Service) checkCategories(ctx context.Context, ids []string, fields fiel
 
 // checkTags records a single "tags" field error if any id is not an existing
 // tag.
-func (s *Service) checkTags(ctx context.Context, ids []string, fields fieldErrors) error {
+func checkTags(ctx context.Context, db store.DBTX, ids []string, fields fieldErrors) error {
 	for _, id := range ids {
 		if fields.has("tags") {
 			return nil
 		}
-		_, err := store.GetTagByID(ctx, s.db, id)
+		_, err := store.GetTagByID(ctx, db, id)
 		if errors.Is(err, store.ErrNotFound) {
 			fields.set("tags", "Unknown tag.")
 			return nil
@@ -1099,11 +1128,11 @@ func (s *Service) checkTags(ctx context.Context, ids []string, fields fieldError
 // is non-empty and does not reference an existing media row. An empty id
 // (unset/cleared cover or OG image) is always valid and short-circuits
 // without a lookup.
-func (s *Service) checkMedia(ctx context.Context, id, field string, fields fieldErrors) error {
+func checkMedia(ctx context.Context, db store.DBTX, id, field string, fields fieldErrors) error {
 	if id == "" {
 		return nil
 	}
-	_, err := store.GetMediaByID(ctx, s.db, id)
+	_, err := store.GetMediaByID(ctx, db, id)
 	if errors.Is(err, store.ErrNotFound) {
 		fields.set(field, "Unknown media.")
 		return nil
@@ -1114,7 +1143,7 @@ func (s *Service) checkMedia(ctx context.Context, id, field string, fields field
 // maybeCreateRevision inserts a revision only when the post's
 // title/excerpt/content_json/content_html differ from the latest revision (or
 // none exists), then prunes to the newest maxRevisionsPerPost.
-func (s *Service) maybeCreateRevision(ctx context.Context, tx store.DBTX, postID, title, excerpt, contentJSON, contentHTML, editorID string) error {
+func (s *Service) maybeCreateRevision(ctx context.Context, tx store.DBTX, postID, title, excerpt, contentJSON, contentHTML, custom, editorID string) error {
 	latest, err := store.LatestRevision(ctx, tx, postID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -1123,18 +1152,20 @@ func (s *Service) maybeCreateRevision(ctx context.Context, tx store.DBTX, postID
 		return err
 	default:
 		if latest.Title == title && latest.Excerpt == excerpt &&
-			latest.ContentJSON == contentJSON && latest.ContentHTML == contentHTML {
+			latest.ContentJSON == contentJSON && latest.ContentHTML == contentHTML &&
+			contentJSONOrLegacyFields(latest.CustomFields) == custom {
 			return nil
 		}
 	}
 
 	if _, err := store.CreateRevision(ctx, tx, store.NewRevision{
-		PostID:      postID,
-		Title:       title,
-		Excerpt:     excerpt,
-		ContentJSON: contentJSON,
-		ContentHTML: contentHTML,
-		EditorID:    editorID,
+		PostID:       postID,
+		Title:        title,
+		Excerpt:      excerpt,
+		ContentJSON:  contentJSON,
+		ContentHTML:  contentHTML,
+		CustomFields: custom,
+		EditorID:     editorID,
 	}); err != nil {
 		return err
 	}
@@ -1174,69 +1205,67 @@ func (s *Service) loadPost(ctx context.Context, id string) (Post, error) {
 	if err != nil {
 		return Post{}, err
 	}
-	return s.hydrate(ctx, row, nil)
+	return hydratePost(ctx, s.db, row, nil)
 }
 
-// hydrate loads a post's categories, tags, author, cover/OG media, and
-// translation siblings. authorCache, when non-nil, memoizes author lookups
-// across a page of posts. Translations include every sibling regardless of
-// status — public serializers filter to published ones.
-func (s *Service) hydrate(ctx context.Context, row store.Post, authorCache map[string]Author) (Post, error) {
-	cats, err := store.GetPostCategories(ctx, s.db, row.ID)
+// hydratePost loads a post's categories, tags, author and cover/OG media.
+// authorCache, when non-nil, memoizes author lookups across a page of
+// posts.
+func hydratePost(ctx context.Context, db store.DBTX, row store.Post, authorCache map[string]store.User) (Post, error) {
+	cats, err := store.GetPostCategories(ctx, db, row.ID)
 	if err != nil {
 		return Post{}, err
 	}
-	tags, err := store.GetPostTags(ctx, s.db, row.ID)
+	tags, err := store.GetPostTags(ctx, db, row.ID)
 	if err != nil {
 		return Post{}, err
 	}
 
+	return hydratePostRelations(ctx, db, row, cats, tags, authorCache)
+}
+
+func hydratePostRelations(ctx context.Context, db store.DBTX, row store.Post, cats []store.Category, tags []store.Tag, authorCache map[string]store.User) (Post, error) {
+	var err error
 	author, ok := lookupCached(authorCache, row.Author)
 	if !ok {
-		u, err := store.GetUserByID(ctx, s.db, row.Author)
+		author, err = store.GetUserByID(ctx, db, row.Author)
 		if err != nil {
 			return Post{}, err
 		}
-		author = s.toAuthor(ctx, u)
 		if authorCache != nil {
 			authorCache[row.Author] = author
 		}
 	}
 
-	coverImage, err := s.lookupMedia(ctx, row.CoverImage)
+	coverImage, err := lookupMedia(ctx, db, row.CoverImage)
 	if err != nil {
 		return Post{}, err
 	}
-	ogImage, err := s.lookupMedia(ctx, row.OGImage)
-	if err != nil {
-		return Post{}, err
-	}
-
-	translations, err := store.ListTranslationSiblings(ctx, s.db, row.TranslationGroup, row.ID, false, time.Time{})
+	ogImage, err := lookupMedia(ctx, db, row.OGImage)
 	if err != nil {
 		return Post{}, err
 	}
 
-	return Post{
-		Row:          row,
-		Author:       author,
-		Categories:   cats,
-		Tags:         tags,
-		CoverImage:   coverImage,
-		OGImage:      ogImage,
-		Translations: translations,
-	}, nil
+	customFields, err := publicCustomFields(ctx, db, row)
+	if err != nil {
+		return Post{}, err
+	}
+	translations, err := store.ListTranslationSiblings(ctx, db, row.TranslationGroup, row.ID, false, time.Time{})
+	if err != nil {
+		return Post{}, err
+	}
+	return Post{Row: row, Author: author, Translations: translations, Categories: cats, Tags: tags, CoverImage: coverImage, OGImage: ogImage, PublicCustomFields: customFields}, nil
 }
 
 // lookupMedia resolves a possibly-empty media id to its row. An empty id
 // returns (nil, nil). A dangling reference (the media row was deleted out
 // of band) also returns (nil, nil) rather than an error — see the Post
 // struct's CoverImage/OGImage doc comment.
-func (s *Service) lookupMedia(ctx context.Context, id string) (*store.Media, error) {
+func lookupMedia(ctx context.Context, db store.DBTX, id string) (*store.Media, error) {
 	if id == "" {
 		return nil, nil
 	}
-	m, err := store.GetMediaByID(ctx, s.db, id)
+	m, err := store.GetMediaByID(ctx, db, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
 	}
@@ -1357,9 +1386,9 @@ func tagIDs(tags []store.Tag) []string {
 	return ids
 }
 
-func lookupCached(cache map[string]Author, id string) (Author, bool) {
+func lookupCached(cache map[string]store.User, id string) (store.User, bool) {
 	if cache == nil {
-		return Author{}, false
+		return store.User{}, false
 	}
 	u, ok := cache[id]
 	return u, ok
@@ -1392,4 +1421,30 @@ func truncateBytes(s string, n int) string {
 func isHTTPURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func (s *Service) hydrate(ctx context.Context, row store.Post, _ map[string]Author) (Post, error) {
+	return hydratePost(ctx, s.db, row, nil)
+}
+func (s *Service) checkCategories(ctx context.Context, ids []string, fields fieldErrors) error {
+	return checkCategories(ctx, s.db, ids, fields)
+}
+func (s *Service) checkTags(ctx context.Context, ids []string, fields fieldErrors) error {
+	return checkTags(ctx, s.db, ids, fields)
+}
+func (s *Service) checkMedia(ctx context.Context, id, field string, fields fieldErrors) error {
+	return checkMedia(ctx, s.db, id, field, fields)
+}
+func (s *Service) lookupMedia(ctx context.Context, id string) (*store.Media, error) {
+	if id == "" {
+		return nil, nil
+	}
+	m, err := store.GetMediaByID(ctx, s.db, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
 }

@@ -1,24 +1,25 @@
 import { slugify } from './slugify';
-import type { PostFull, PostMediaRef, PostPayload, PostStatus, ReviewStatus } from './api';
+import type { CustomFieldValue, PostFull, PostMediaRef, PostPayload, PostStatus } from './api';
 
 export interface PostFormSnapshot {
+	locale: string;
+	translateOf: string;
+	metadataText: string;
 	title: string;
 	slug: string;
 	excerpt: string;
 	/** Serialized Lexical editor state JSON — the field dirty tracking keys on. */
 	contentJson: string;
+	customFields: Record<string, CustomFieldValue>;
 	status: PostStatus;
 	authorId: string;
 	categoryIds: string[];
 	tagIds: string[];
 	featured: boolean;
-	locale: string;
-	translateOf: string;
 	seoTitle: string;
 	seoDescription: string;
+	noIndex: boolean;
 	canonicalUrl: string;
-	/** Pretty-printed JSON object text for the custom metadata editor. */
-	metadataText: string;
 	/** Media id of the current cover/OG image, or "" when unset — this (not the object) is what dirty tracking and payload building key on. */
 	coverImageId: string;
 	ogImageId: string;
@@ -33,48 +34,25 @@ function sameIds(a: string[], b: string[]): boolean {
 
 function snapshotsEqual(a: PostFormSnapshot, b: PostFormSnapshot): boolean {
 	return (
+		a.locale === b.locale && a.translateOf === b.translateOf && a.metadataText === b.metadataText &&
 		a.title === b.title &&
 		a.slug === b.slug &&
 		a.excerpt === b.excerpt &&
 		a.contentJson === b.contentJson &&
+		Object.keys(a.customFields).length === Object.keys(b.customFields).length &&
+		Object.entries(a.customFields).every(([key, value]) => b.customFields[key] === value) &&
 		a.status === b.status &&
 		a.authorId === b.authorId &&
 		a.featured === b.featured &&
-		a.locale === b.locale &&
-		a.translateOf === b.translateOf &&
 		a.seoTitle === b.seoTitle &&
 		a.seoDescription === b.seoDescription &&
+		a.noIndex === b.noIndex &&
 		a.canonicalUrl === b.canonicalUrl &&
-		a.metadataText === b.metadataText &&
 		a.coverImageId === b.coverImageId &&
 		a.ogImageId === b.ogImageId &&
 		sameIds(a.categoryIds, b.categoryIds) &&
 		sameIds(a.tagIds, b.tagIds)
 	);
-}
-
-/** Serialize a metadata object for the editor textarea (stable empty = `{}`). */
-export function formatMetadataText(value: Record<string, unknown> | null | undefined): string {
-	if (!value || Object.keys(value).length === 0) return '{}';
-	try {
-		return JSON.stringify(value, null, 2);
-	} catch {
-		return '{}';
-	}
-}
-
-/** Parse editor metadata text into an object, or return an error message. */
-export function parseMetadataText(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
-	const trimmed = text.trim() === '' ? '{}' : text;
-	try {
-		const parsed = JSON.parse(trimmed) as unknown;
-		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-			return { ok: false, error: 'Metadata must be a JSON object.' };
-		}
-		return { ok: true, value: parsed as Record<string, unknown> };
-	} catch {
-		return { ok: false, error: 'Metadata must be valid JSON.' };
-	}
 }
 
 /**
@@ -92,6 +70,10 @@ export function parseMetadataText(text: string): { ok: true; value: Record<strin
  * rendering anything — see post-editor-state.test.ts.
  */
 export class PostEditorState {
+	locale = $state('en');
+	reviewStatus = $state<PostFull['review_status']>('none');
+	translateOf = $state('');
+	metadataText = $state('{}');
 	title = $state('');
 	slug = $state('');
 	excerpt = $state('');
@@ -101,6 +83,7 @@ export class PostEditorState {
 	 * NOT part of the dirty snapshot — it always moves together with the JSON.
 	 */
 	contentJson = $state('');
+	customFields = $state<Record<string, CustomFieldValue>>({});
 	/** HTML exported from the editor; sent to the server, which re-sanitizes it. */
 	contentHtml = $state('');
 	status = $state<PostStatus>('draft');
@@ -108,11 +91,6 @@ export class PostEditorState {
 	publishedAt = $state<string | null>(null);
 	/** The post's scheduled publish time while status is "scheduled". Read-only here — only the schedule op changes it. */
 	scheduledFor = $state<string | null>(null);
-	/** Editorial review state (v0.3). Read-only here — only review ops change it. */
-	reviewStatus = $state<ReviewStatus>('none');
-	reviewNote = $state('');
-	reviewedAt = $state<string | null>(null);
-	submittedForReviewAt = $state<string | null>(null);
 	/** Server timestamps, shown as read-only meta in the editor sidebar. Not part of the dirty snapshot. */
 	createdAt = $state<string | null>(null);
 	updatedAt = $state<string | null>(null);
@@ -120,14 +98,10 @@ export class PostEditorState {
 	categoryIds = $state<string[]>([]);
 	tagIds = $state<string[]>([]);
 	featured = $state(false);
-	locale = $state('en');
-	/** Post id to link as a translation of; "" means no link / unlink on save when changed from baseline. */
-	translateOf = $state('');
 	seoTitle = $state('');
 	seoDescription = $state('');
+	noIndex = $state(false);
 	canonicalUrl = $state('');
-	/** Pretty-printed custom metadata JSON object text. */
-	metadataText = $state('{}');
 	/** Currently selected cover/OG image, or null when unset. Assigned directly by PostEditor.svelte after a MediaPicker pick, same as categoryIds/featured. */
 	coverImage = $state<PostMediaRef | null>(null);
 	ogImage = $state<PostMediaRef | null>(null);
@@ -141,21 +115,21 @@ export class PostEditorState {
 
 	snapshot(): PostFormSnapshot {
 		return {
+			locale: this.locale, translateOf: this.translateOf, metadataText: this.metadataText,
 			title: this.title,
 			slug: this.slug,
 			excerpt: this.excerpt,
 			contentJson: this.contentJson,
+			customFields: { ...this.customFields },
 			status: this.status,
 			authorId: this.authorId,
 			categoryIds: this.categoryIds,
 			tagIds: this.tagIds,
 			featured: this.featured,
-			locale: this.locale,
-			translateOf: this.translateOf,
 			seoTitle: this.seoTitle,
 			seoDescription: this.seoDescription,
+			noIndex: this.noIndex,
 			canonicalUrl: this.canonicalUrl,
-			metadataText: this.metadataText,
 			coverImageId: this.coverImage?.id ?? '',
 			ogImageId: this.ogImage?.id ?? ''
 		};
@@ -210,30 +184,27 @@ export class PostEditorState {
 
 	/** Resets to a blank new-post form, defaulting the author when given. */
 	resetForNew(defaultAuthorId = ''): void {
+		this.reviewStatus = 'none';
+		this.locale = 'en'; this.translateOf = ''; this.metadataText = '{}';
 		this.title = '';
 		this.slug = '';
 		this.excerpt = '';
+		this.customFields = {};
 		this.contentJson = '';
 		this.contentHtml = '';
 		this.status = 'draft';
 		this.publishedAt = null;
 		this.scheduledFor = null;
-		this.reviewStatus = 'none';
-		this.reviewNote = '';
-		this.reviewedAt = null;
-		this.submittedForReviewAt = null;
 		this.createdAt = null;
 		this.updatedAt = null;
 		this.authorId = defaultAuthorId;
 		this.categoryIds = [];
 		this.tagIds = [];
 		this.featured = false;
-		this.locale = 'en';
-		this.translateOf = '';
 		this.seoTitle = '';
 		this.seoDescription = '';
+		this.noIndex = false;
 		this.canonicalUrl = '';
-		this.metadataText = '{}';
 		this.coverImage = null;
 		this.ogImage = null;
 		this.slugTouched = false;
@@ -253,30 +224,27 @@ export class PostEditorState {
 	 * PostEditor.svelte actually calls for both saves and status ops.
 	 */
 	loadFromPost(post: PostFull): void {
+		this.reviewStatus = post.review_status ?? 'none';
+		this.locale = post.locale ?? 'en'; this.translateOf = ''; this.metadataText = JSON.stringify(post.metadata ?? {}, null, 2);
 		this.title = post.title;
 		this.slug = post.slug;
 		this.excerpt = post.excerpt;
+		this.customFields = { ...post.custom_fields };
 		this.contentJson = post.content_json ?? '';
 		this.contentHtml = post.content_html ?? '';
 		this.status = post.status;
 		this.publishedAt = post.published_at;
 		this.scheduledFor = post.scheduled_for;
-		this.reviewStatus = post.review_status ?? 'none';
-		this.reviewNote = post.review_note ?? '';
-		this.reviewedAt = post.reviewed_at;
-		this.submittedForReviewAt = post.submitted_for_review_at;
 		this.createdAt = post.created_at;
 		this.updatedAt = post.updated_at;
 		this.authorId = post.author.id;
 		this.categoryIds = post.categories.map((category) => category.id);
 		this.tagIds = post.tags.map((tag) => tag.id);
 		this.featured = post.featured;
-		this.locale = post.locale || 'en';
-		this.translateOf = '';
 		this.seoTitle = post.seo_title;
 		this.seoDescription = post.seo_description;
+		this.noIndex = post.seo_noindex ?? false;
 		this.canonicalUrl = post.canonical_url;
-		this.metadataText = formatMetadataText(post.metadata);
 		this.coverImage = post.cover_image;
 		this.ogImage = post.og_image;
 		this.slugTouched = true;
@@ -293,12 +261,57 @@ export class PostEditorState {
 		this.loadFromPost(post);
 	}
 
+	/** Merge only the editor's changes into the server's current working copy. */
+	toWorkingDraftPatch(): Partial<PostPayload> {
+		const base = this.#baseline;
+		const patch: Partial<PostPayload> = {};
+		if (this.title !== base.title) patch.title = this.title;
+		if (this.slug !== base.slug) patch.slug = this.slug;
+		if (this.excerpt !== base.excerpt) patch.excerpt = this.excerpt;
+		if (this.contentJson !== base.contentJson) {
+			patch.content_json = this.contentJson;
+			patch.content_html = this.contentHtml;
+		}
+		if (this.authorId !== base.authorId) patch.author = this.authorId;
+		if (!sameIds(this.categoryIds, base.categoryIds)) patch.categories = this.categoryIds;
+		if (!sameIds(this.tagIds, base.tagIds)) patch.tags = this.tagIds;
+		if (this.featured !== base.featured) patch.featured = this.featured;
+		if (this.seoTitle !== base.seoTitle) patch.seo_title = this.seoTitle;
+		if (this.seoDescription !== base.seoDescription) patch.seo_description = this.seoDescription;
+		if (this.locale !== base.locale) patch.locale = this.locale;
+		if (this.translateOf !== base.translateOf) patch.translate_of = this.translateOf;
+		if (this.metadataText !== base.metadataText) {
+			const parsed: unknown = JSON.parse(this.metadataText.trim() || '{}');
+			if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Metadata must be a JSON object.');
+			patch.metadata = parsed as Record<string, unknown>;
+		}
+		if (this.noIndex !== base.noIndex) patch.seo_noindex = this.noIndex;
+		if (this.canonicalUrl !== base.canonicalUrl) patch.canonical_url = this.canonicalUrl;
+		const cover = this.coverImage?.id ?? '';
+		const og = this.ogImage?.id ?? '';
+		if (cover !== base.coverImageId) patch.cover_image = cover;
+		if (og !== base.ogImageId) patch.og_image = og;
+		const fieldChanges: Record<string, CustomFieldValue> = {};
+		for (const key of new Set([...Object.keys(base.customFields), ...Object.keys(this.customFields)])) {
+			if (base.customFields[key] !== this.customFields[key]) fieldChanges[key] = this.customFields[key] ?? null;
+		}
+		if (Object.keys(fieldChanges).length) patch.custom_fields = fieldChanges;
+		return patch;
+	}
+
 	toPayload(): PostPayload {
+		const metadata: unknown = JSON.parse(this.metadataText.trim() || '{}');
+		if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('Metadata must be a JSON object.');
+
 		return {
 			title: this.title,
+			...(this.isNew || this.locale !== this.#baseline.locale ? { locale: this.locale } : {}),
+			...(this.translateOf ? { translate_of: this.translateOf } : {}),
+			...(this.isNew || this.metadataText !== this.#baseline.metadataText ? { metadata: metadata as Record<string, unknown> } : {}),
 			slug: this.slug,
 			excerpt: this.excerpt,
 			content_json: this.contentJson,
+			...(Object.keys(this.customFields).length ? { custom_fields: this.customFields } : {}),
 			content_html: this.contentHtml,
 			// No `status` here — status changes only via the dedicated ops
 			// (publish/unpublish/schedule/archive), never through save.
@@ -306,15 +319,10 @@ export class PostEditorState {
 			categories: this.categoryIds,
 			tags: this.tagIds,
 			featured: this.featured,
-			locale: this.locale || undefined,
-			translate_of: this.translateOf.trim() === '' ? undefined : this.translateOf.trim(),
 			seo_title: this.seoTitle,
 			seo_description: this.seoDescription,
+			seo_noindex: this.noIndex,
 			canonical_url: this.canonicalUrl,
-			metadata: (() => {
-				const parsed = parseMetadataText(this.metadataText);
-				return parsed.ok ? parsed.value : {};
-			})(),
 			// Always send the current value (id or "") rather than omitting when
 			// untouched — simpler than tracking a third "touched" state, and
 			// matches the PATCH contract (omitted = unchanged, "" = clear).

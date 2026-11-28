@@ -1,14 +1,26 @@
 package content
 
-import "context"
+import (
+	"context"
+
+	"github.com/pocketpress/pocketpress/internal/store"
+)
+
+// PostTaxonomy holds the associations a post had immediately before an edit.
+type PostTaxonomy struct {
+	Slug       string
+	Categories []store.Category
+	Tags       []store.Tag
+}
 
 // Events is the content service's outbound notification seam: it is called
 // after a post's publish state changes, so a later subsystem can react
 // without the service knowing how. Phase 6 only defines the seam and fires a
 // no-op default; Phase 7 replaces the default with the webhook dispatcher.
 //
-// Every method receives the fully-hydrated post aggregate as it exists after
-// the change. Implementations must not block the request (Phase 7's
+// Methods receive the hydrated post involved in the change. PostUpdated also
+// receives the previous taxonomy when the edit modifies its associations.
+// Implementations must not block the request (Phase 7's
 // dispatcher enqueues and returns); the service calls them synchronously
 // after the storage write commits.
 //
@@ -27,7 +39,7 @@ import "context"
 type Events interface {
 	PostPublished(ctx context.Context, p *Post)
 	PostUnpublished(ctx context.Context, p *Post)
-	PostUpdated(ctx context.Context, p *Post)
+	PostUpdated(ctx context.Context, p *Post, previous *PostTaxonomy)
 	PostDeleted(ctx context.Context, p *Post)
 }
 
@@ -35,7 +47,7 @@ type Events interface {
 // is what a Service uses until SetEvents installs a real sink (Phase 7).
 type NoopEvents struct{}
 
-func (NoopEvents) PostPublished(context.Context, *Post)   {}
-func (NoopEvents) PostUnpublished(context.Context, *Post) {}
-func (NoopEvents) PostUpdated(context.Context, *Post)     {}
-func (NoopEvents) PostDeleted(context.Context, *Post)     {}
+func (NoopEvents) PostPublished(context.Context, *Post)              {}
+func (NoopEvents) PostUnpublished(context.Context, *Post)            {}
+func (NoopEvents) PostUpdated(context.Context, *Post, *PostTaxonomy) {}
+func (NoopEvents) PostDeleted(context.Context, *Post)                {}

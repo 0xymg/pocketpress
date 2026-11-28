@@ -15,8 +15,8 @@
 	bind:this={ref}
 	data-slot="input"
 	class={cn(
-		'flex h-10 w-full min-w-0 rounded-[3px] border border-stone-200 bg-[var(--theme-input-bg)] px-[15px] py-2 text-[13px] text-stone-900 outline-none transition-colors [box-shadow:0_2px_2px_-1px_rgba(0,0,0,0.1)] placeholder:text-stone-400 hover:border-stone-300 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 disabled:[box-shadow:none]',
-		'focus-visible:border-stone-400',
+		'flex h-[var(--field-height)] w-full min-w-0 rounded-md border border-input bg-[var(--theme-input-bg)] px-3 py-2 text-[length:var(--control-font-size)] text-stone-900 compact:px-3 compact:py-1.5 outline-none transition-colors placeholder:text-stone-400 hover:border-stone-300 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50',
+		'focus-visible:border-primary',
 		'aria-invalid:border-[var(--theme-error-500)] aria-invalid:bg-[var(--theme-error-50)]',
 		className
 	)}

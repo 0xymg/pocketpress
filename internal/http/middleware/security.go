@@ -56,7 +56,13 @@ func SecurityHeaders(cfg SecurityConfig) func(http.Handler) http.Handler {
 			h := w.Header()
 			h.Set("X-Content-Type-Options", "nosniff")
 			h.Set("X-Frame-Options", "DENY")
-			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			path := strings.TrimSuffix(r.URL.Path, "/")
+			if path == "/invite" || path == "/api/admin/v1/invitations" || strings.HasPrefix(path, "/api/admin/v1/invitations/") {
+				h.Set("Referrer-Policy", "no-referrer")
+				h.Set("Cache-Control", "no-store")
+			} else {
+				h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			}
 
 			if cfg.Production && (r.TLS != nil || cfg.PublicURLHTTPS) {
 				h.Set("Strict-Transport-Security", hstsValue)

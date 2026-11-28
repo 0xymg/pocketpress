@@ -472,7 +472,7 @@ func TestSettingsGetAndValidation(t *testing.T) {
 	for _, k := range []string{
 		"site_name", "site_url", "admin_title", "locale", "available_locales", "timezone",
 		"default_author", "cors_origins", "public_api_enabled",
-		"preview_url_template", "webhook_user_agent",
+		"preview_url_template", "webhook_user_agent", "post_url_template",
 	} {
 		if _, ok := s[k]; !ok {
 			t.Fatalf("settings missing key %q: %s", k, raw)
@@ -522,6 +522,9 @@ func TestSettingsGetAndValidation(t *testing.T) {
 		{"unknown default_author", map[string]any{"default_author": "no-such-user"}, "default_author"},
 		{"template without token", map[string]any{"preview_url_template": "https://x.example.com/p/{slug}"}, "preview_url_template"},
 		{"template not http", map[string]any{"preview_url_template": "ftp://x/{token}"}, "preview_url_template"},
+		{"post template missing slug", map[string]any{"post_url_template": "https://example.com/blog"}, "post_url_template"},
+		{"post template invalid type", map[string]any{"post_url_template": 42}, "post_url_template"},
+		{"post template credentials", map[string]any{"post_url_template": "https://user:pass@example.com/{slug}"}, "post_url_template"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

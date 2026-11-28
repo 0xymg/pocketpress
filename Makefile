@@ -25,7 +25,7 @@ SDK      := sdk
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev build build-admin ensure-dist test lint clean
+.PHONY: help dev build build-admin ensure-dist test test-e2e lint clean
 
 help: ## Show this help
 	@echo "PocketPress make targets:"
@@ -80,6 +80,9 @@ test: ensure-dist ## Run Go, admin, and SDK test suites
 		npm ci --prefix $(SDK); \
 	fi
 	npm test --prefix $(SDK)
+
+test-e2e: ## Run the Playwright publishing flow (install e2e dependencies and Chromium first)
+	npm test --prefix e2e
 
 lint: ensure-dist ## Check gofmt, go vet, admin type-check, and SDK type-check
 	@echo "Checking gofmt..."

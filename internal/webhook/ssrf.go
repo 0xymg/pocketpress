@@ -36,15 +36,16 @@ var blockedHostSuffixes = []string{".localhost", ".local", ".internal"}
 var errBlockedAddress = errors.New("webhook: blocked private network address")
 
 // ValidateWebhookURL checks a webhook URL at create/update time. In every
-// environment the value must parse as an absolute http(s) URL with a host. In
+// environment the value must parse as an absolute http(s) URL with a hostname
+// and no embedded credentials. In
 // production it must additionally use https and must not name a loopback,
 // private, link-local, ULA or multicast IP literal, nor a localhost/*.localhost
 // /*.local/*.internal host — a static, best-effort SSRF guard complemented by
 // the DNS-rebinding-resistant dial-time check in newDeliveryTransport. In
-// development every http(s) URL is allowed (local receivers are the norm).
+// development local http(s) receivers are allowed.
 func ValidateWebhookURL(raw string, production bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return errors.New(urlInvalidMessage)
 	}
 	if !production {
@@ -146,6 +147,9 @@ func newDeliveryTransport(production bool, resolve resolverFunc) *http.Transport
 		ResponseHeaderTimeout: responseHeaderTimout,
 	}
 	if production {
+		// A forward proxy resolves the actual target outside our dial guard.
+		// Connect directly so every destination IP is checked here.
+		t.Proxy = nil
 		if resolve == nil {
 			resolve = defaultResolver
 		}

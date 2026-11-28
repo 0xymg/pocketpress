@@ -13,10 +13,10 @@ pp_data/
 admin/node_modules/
 admin/dist/
 
-# JavaScript/TypeScript SDK
+# JavaScript SDK
 sdk/node_modules/
 sdk/dist/
-sdk/coverage/
+sdk/*.tgz
 
 # Environment
 .env

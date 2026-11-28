@@ -304,3 +304,49 @@ func TestWorkerTruncatesResponseBody(t *testing.T) {
 		t.Fatalf("response_body length = %d, want <= %d", len(*d.ResponseBody), maxResponseBodyBytes)
 	}
 }
+
+func TestWorkerRecordsRedirectAsFailedAttempt(t *testing.T) {
+	db := newTestDB(t)
+	cipher := testCipher()
+	dp := NewDispatcher(db, nil)
+	svc := NewService(db, cipher, dp, false, nil)
+	wh, _, err := svc.Create(context.Background(), CreateInput{
+		Name: "redirect", URL: "https://receiver.example.com/hook", Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := dp.EnqueueTest(context.Background(), wh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	client := &http.Client{
+		Timeout:       time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return nil },
+		Transport: deliveryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls > 1 {
+				t.Fatal("worker followed a redirect")
+			}
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": {"https://other.example.com/hook"}},
+				Body:       io.NopCloser(strings.NewReader("moved")),
+				Request:    req,
+			}, nil
+		}),
+	}
+	w := NewWorker(db, cipher, client, nil)
+	if client.Timeout != time.Second || client.CheckRedirect(nil, nil) != nil {
+		t.Fatal("NewWorker changed the caller's shared client")
+	}
+	w.processDue(context.Background())
+	d := getDelivery(t, db, id)
+	if calls != 1 || d.Status != store.DeliveryStatusPending || d.Attempt != 1 || d.NextAttemptAt == nil {
+		t.Fatalf("redirect outcome: calls=%d delivery=%+v", calls, d)
+	}
+	if d.ResponseCode == nil || *d.ResponseCode != http.StatusTemporaryRedirect || d.ResponseBody == nil || *d.ResponseBody != "moved" {
+		t.Fatalf("redirect response was not recorded: %+v", d)
+	}
+}

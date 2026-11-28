@@ -17,8 +17,8 @@ type metaDTO struct {
 	TotalPages int `json:"total_pages"`
 }
 
-// authorDTO is the public author projection embedded in a post and returned
-// by /api/v1/authors — never email or role.
+// authorDTO is the minimal {id,name} author projection embedded in a post
+// — never email or role.
 type authorDTO struct {
 	ID       string  `json:"id"`
 	Name     string  `json:"name"`
@@ -53,18 +53,16 @@ type seoDTO struct {
 	Description  *string `json:"description"`
 	CanonicalURL *string `json:"canonical_url"`
 	OGImageURL   *string `json:"og_image_url"`
-}
-
-// translationDTO is a published sibling in the same translation group.
-type translationDTO struct {
-	Locale string `json:"locale"`
-	Slug   string `json:"slug"`
+	NoIndex      bool    `json:"noindex,omitempty"`
 }
 
 // postDTO is the frozen public POST shape (development plan section 6).
 // It deliberately never carries status, content_json, content_text,
 // scheduled_for or any other admin-only/internal field.
 type postDTO struct {
+	Locale       string           `json:"locale"`
+	Translations []translationDTO `json:"translations"`
+	Metadata     json.RawMessage  `json:"metadata"`
 	ID           string           `json:"id"`
 	Title        string           `json:"title"`
 	Slug         string           `json:"slug"`
@@ -75,12 +73,10 @@ type postDTO struct {
 	Categories   []termDTO        `json:"categories"`
 	Tags         []termDTO        `json:"tags"`
 	Featured     bool             `json:"featured"`
-	Locale       string           `json:"locale"`
-	Translations []translationDTO `json:"translations"`
 	SEO          seoDTO           `json:"seo"`
-	Metadata     json.RawMessage  `json:"metadata"`
 	PublishedAt  *time.Time       `json:"published_at"`
 	UpdatedAt    time.Time        `json:"updated_at"`
+	CustomFields map[string]any   `json:"custom_fields,omitempty"`
 }
 
 // toPostDTO builds the public post shape from a hydrated content.Post. For a
@@ -88,65 +84,62 @@ type postDTO struct {
 // timestamp; for a draft served through the authorized preview endpoint it is
 // nil and serializes as JSON null. Both the published detail endpoint and the
 // preview endpoint share this serializer, so it tolerates a nil published_at.
-// translations only lists published siblings (draft/scheduled siblings stay
-// out of the public contract).
 func toPostDTO(p content.Post) postDTO {
-	locale := p.Row.Locale
-	if locale == "" {
-		locale = "en"
+	ogImage := p.OGImage
+	if p.Row.Kind == store.PostKindPost && ogImage == nil {
+		ogImage = p.CoverImage
 	}
 	return postDTO{
+		Locale: p.Row.Locale, Translations: toPublicTranslations(p.Translations), Metadata: metadataRaw(p.Row.Metadata),
+		CustomFields: toCustomFieldsDTO(p.PublicCustomFields),
 		ID:           p.Row.ID,
 		Title:        p.Row.Title,
 		Slug:         p.Row.Slug,
 		Excerpt:      p.Row.Excerpt,
 		ContentHTML:  p.Row.ContentHTML,
 		CoverImage:   toCoverImageDTO(p.CoverImage),
-		Author:       toAuthorDTO(p.Author),
+		Author:       toAuthorDTO(content.Author{ID: p.Author.ID, Name: p.Author.Name, Slug: p.Author.Slug, Bio: p.Author.Bio, Website: p.Author.Website, Location: p.Author.Location}),
 		Categories:   toTermDTOs(p.Categories),
 		Tags:         toTagTermDTOs(p.Tags),
 		Featured:     p.Row.Featured,
-		Locale:       locale,
-		Translations: toPublicTranslations(p.Translations),
 		SEO: seoDTO{
 			Title:        stringOrNil(p.Row.SEOTitle),
 			Description:  stringOrNil(p.Row.SEODescription),
 			CanonicalURL: stringOrNil(p.Row.CanonicalURL),
-			OGImageURL:   mediaURLOrNil(p.OGImage),
+			OGImageURL:   mediaURLOrNil(ogImage),
+			NoIndex:      p.Row.NoIndex,
 		},
-		Metadata:    metadataRaw(p.Row.Metadata),
 		PublishedAt: p.Row.PublishedAt,
 		UpdatedAt:   p.Row.UpdatedAt,
 	}
 }
 
-func metadataRaw(s string) json.RawMessage {
-	if s == "" {
-		return json.RawMessage("{}")
+func toCustomFieldsDTO(fields map[string]any) map[string]any {
+	result := make(map[string]any, len(fields))
+	for key, field := range fields {
+		result[key] = toCustomFieldDTO(field)
 	}
-	return json.RawMessage(s)
+	return result
 }
 
-func toPublicTranslations(refs []store.TranslationRef) []translationDTO {
-	out := make([]translationDTO, 0, len(refs))
-	for _, ref := range refs {
-		if ref.Status != store.PostStatusPublished {
-			continue
+func toCustomFieldDTO(value any) any {
+	switch value := value.(type) {
+	case *store.Media:
+		return toCoverImageDTO(value)
+	case map[string]any:
+		result := make(map[string]any, len(value))
+		for key, field := range value {
+			result[key] = toCustomFieldDTO(field)
 		}
-		out = append(out, translationDTO{Locale: ref.Locale, Slug: ref.Slug})
-	}
-	return out
-}
-
-func toAuthorDTO(a content.Author) authorDTO {
-	return authorDTO{
-		ID:       a.ID,
-		Name:     a.Name,
-		Slug:     a.Slug,
-		Bio:      stringOrNil(a.Bio),
-		Website:  stringOrNil(a.Website),
-		Location: stringOrNil(a.Location),
-		Avatar:   stringOrNil(a.AvatarURL),
+		return result
+	case []any:
+		result := make([]any, len(value))
+		for i, item := range value {
+			result[i] = toCustomFieldDTO(item)
+		}
+		return result
+	default:
+		return value
 	}
 }
 
@@ -227,4 +220,39 @@ func stringOrNil(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+type translationDTO struct {
+	Locale string `json:"locale"`
+	Slug   string `json:"slug"`
+}
+
+func metadataRaw(s string) json.RawMessage {
+	if s == "" {
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(s)
+}
+
+func toPublicTranslations(refs []store.TranslationRef) []translationDTO {
+	out := make([]translationDTO, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Status != store.PostStatusPublished {
+			continue
+		}
+		out = append(out, translationDTO{Locale: ref.Locale, Slug: ref.Slug})
+	}
+	return out
+}
+
+func toAuthorDTO(a content.Author) authorDTO {
+	return authorDTO{
+		ID:       a.ID,
+		Name:     a.Name,
+		Slug:     a.Slug,
+		Bio:      stringOrNil(a.Bio),
+		Website:  stringOrNil(a.Website),
+		Location: stringOrNil(a.Location),
+		Avatar:   stringOrNil(a.AvatarURL),
+	}
 }

@@ -33,6 +33,10 @@ func UserFromContext(ctx context.Context) (store.User, bool) {
 	return u, ok
 }
 
+func WithAuthenticatedUser(ctx context.Context, user store.User) context.Context {
+	return context.WithValue(ctx, userContextKey, user)
+}
+
 // RequireUser builds middleware that authenticates the request from the
 // session cookie. On success it stores the resolved user in the request
 // context (retrievable with UserFromContext) and calls next; otherwise it
@@ -54,7 +58,7 @@ func RequireUser(resolver UserResolver) func(http.Handler) http.Handler {
 				return
 			}
 
-			ctx := context.WithValue(r.Context(), userContextKey, user)
+			ctx := WithAuthenticatedUser(r.Context(), user)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

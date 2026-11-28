@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // Up returns the versions it applied, in the order applied. Calling Up
 // again on an up-to-date database is a no-op: it returns a nil slice.
 func Up(ctx context.Context, db *sql.DB) ([]string, error) {
+	if engine := Dialect(db); engine != SQLite {
+		return migrateExternal(ctx, db, engine)
+	}
 	if err := ensureMigrationsTable(ctx, db); err != nil {
 		return nil, err
 	}
@@ -49,7 +52,18 @@ func Up(ctx context.Context, db *sql.DB) ([]string, error) {
 			continue
 		}
 
-		if err := applyMigration(ctx, db, m.Version, m.Up); err != nil {
+		script := m.Up
+		if m.Version == "0005_webhook_filters" && applied["0004_webhook_filters"] {
+			var hasColumn bool
+			err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('webhooks') WHERE name = 'filters')").Scan(&hasColumn)
+			if err != nil {
+				return newlyApplied, fmt.Errorf("check prior webhook filter migration: %w", err)
+			}
+			if hasColumn {
+				script = "SELECT 1"
+			}
+		}
+		if err := applyMigration(ctx, db, m.Version, script); err != nil {
 			return newlyApplied, fmt.Errorf("apply migration %s: %w", m.Version, err)
 		}
 		newlyApplied = append(newlyApplied, m.Version)
@@ -65,6 +79,9 @@ func Up(ctx context.Context, db *sql.DB) ([]string, error) {
 // Down returns the version it rolled back, or "" if no migrations were
 // applied (nothing to do).
 func Down(ctx context.Context, db *sql.DB) (string, error) {
+	if Dialect(db) != SQLite {
+		return "", fmt.Errorf("network database migrations are forward-only")
+	}
 	if err := ensureMigrationsTable(ctx, db); err != nil {
 		return "", err
 	}
@@ -111,7 +128,7 @@ func ensureMigrationsTable(ctx context.Context, db *sql.DB) error {
 
 // appliedVersions returns the set of migration versions already recorded
 // in schema_migrations.
-func appliedVersions(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+func appliedVersions(ctx context.Context, db DBTX) (map[string]bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return nil, fmt.Errorf("query schema_migrations: %w", err)

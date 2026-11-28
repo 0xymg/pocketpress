@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -328,6 +329,63 @@ func TestMediaListSearchAndPagination(t *testing.T) {
 	}
 }
 
+func TestMediaSortAcrossPages(t *testing.T) {
+	env := newTestEnv(t, false)
+	env.setup(t)
+	folder := createFolderViaHTTP(t, env, env.client, "Press", "")
+	// Fixed IDs and timestamps make ties and cross-page ordering reproducible.
+	_, err := env.db.ExecContext(t.Context(), `INSERT INTO media
+		(id,file_key,original_name,mime,size,created_at,folder_id) VALUES
+		('a','a','echo.png','image/png',50,'2026-01-03T01:00:00Z',NULL),
+		('b','b','Bravo.jpg','image/jpeg',150,'2026-01-01T01:00:00Z',NULL),
+		('c','c','alpha.png','image/png',50,'2026-01-02T01:00:00Z',?),
+		('d','d','ECHO.png','image/png',100,'2026-01-03T01:00:00Z',?)`, folder, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"sort=name", []string{"c", "b", "a", "d"}},
+		{"sort=name&order=desc", []string{"d", "a", "b", "c"}},
+		{"sort=type&order=asc", []string{"b", "a", "c", "d"}},
+		{"sort=type&order=desc", []string{"d", "c", "a", "b"}},
+		{"sort=size&order=asc", []string{"a", "c", "d", "b"}},
+		{"sort=size&order=desc", []string{"b", "d", "c", "a"}},
+		{"sort=date&order=asc", []string{"b", "c", "a", "d"}},
+		{"sort=date", []string{"d", "a", "c", "b"}},
+		{"", []string{"d", "a", "c", "b"}},
+		{"sort=size&folder_id=", []string{"a", "b"}},
+		{"sort=name&order=desc&folder_id=" + folder + "&search=png", []string{"d", "c"}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			var ids []string
+			for page := 1; page <= (len(tc.want)+1)/2; page++ {
+				url := mediaAPI + "?per_page=2&page=" + strconv.Itoa(page) + "&" + tc.query
+				reply := folderResponse(t, env.do(t, http.MethodGet, url, nil), 200)
+				if total := reply["meta"].(map[string]any)["total_items"]; total != float64(len(tc.want)) {
+					t.Fatalf("total_items = %v, want %d", total, len(tc.want))
+				}
+				for _, item := range reply["media"].([]any) {
+					ids = append(ids, item.(map[string]any)["id"].(string))
+				}
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Errorf("sorted IDs = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+	for _, field := range []string{"sort", "order"} {
+		resp := env.do(t, http.MethodGet, mediaAPI+"?"+field+"=invalid", nil)
+		body := folderResponse(t, resp, http.StatusBadRequest)
+		details := body["error"].(map[string]any)["details"].(map[string]any)
+		if errorCode(t, body) != "validation_failed" || details[field] == nil {
+			t.Errorf("unexpected error for invalid %s: %v", field, body)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Alt text
 // ---------------------------------------------------------------------------
@@ -564,7 +622,7 @@ func TestPostCoverAndOGImageSetClearValidate(t *testing.T) {
 
 	gotOG, ok := post["og_image"].(map[string]any)
 	if !ok || gotOG["id"] != og["id"] {
-		t.Fatalf("post og_image = %v, want the uploaded og media", post["og_image"])
+		t.Fatalf("post og_image = %v, want the uploaded OG media", post["og_image"])
 	}
 
 	id := post["id"].(string)
@@ -579,7 +637,7 @@ func TestPostCoverAndOGImageSetClearValidate(t *testing.T) {
 		t.Fatalf("cover_image after unrelated patch = %v, want unchanged", postField(t, m, "cover_image"))
 	}
 
-	// Sending "" clears cover_image (and leaves og_image untouched).
+	// Clearing the cover preserves the separate OG image.
 	resp = env.do(t, http.MethodPatch, "/api/admin/v1/posts/"+id, map[string]any{"cover_image": ""})
 	_, m = readJSON(t, resp)
 	if resp.StatusCode != http.StatusOK {
@@ -588,8 +646,17 @@ func TestPostCoverAndOGImageSetClearValidate(t *testing.T) {
 	if postField(t, m, "cover_image") != nil {
 		t.Fatalf("cover_image after clearing = %v, want null", postField(t, m, "cover_image"))
 	}
-	if postField(t, m, "og_image").(map[string]any)["id"] != og["id"] {
-		t.Fatalf("og_image after clearing cover_image = %v, want unchanged", postField(t, m, "og_image"))
+	if image, ok := postField(t, m, "og_image").(map[string]any); !ok || image["id"] != og["id"] {
+		t.Fatalf("og_image after clearing cover_image = %v, want the separate OG media", image)
+	}
+
+	resp = env.do(t, http.MethodPatch, "/api/admin/v1/posts/"+id, map[string]any{"cover_image": cover["id"], "og_image": ""})
+	_, m = readJSON(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restore cover and clear OG status = %d, want 200", resp.StatusCode)
+	}
+	if image, ok := postField(t, m, "cover_image").(map[string]any); !ok || image["id"] != cover["id"] || postField(t, m, "og_image") != nil {
+		t.Fatalf("cover and OG after clearing OG = %v, %v", image, postField(t, m, "og_image"))
 	}
 
 	// An unknown media id is a field-level validation error on create...
@@ -660,6 +727,6 @@ func TestPostDuplicateCopiesImages(t *testing.T) {
 	}
 	dupOG, ok := dup["og_image"].(map[string]any)
 	if !ok || dupOG["id"] != og["id"] {
-		t.Fatalf("duplicate og_image = %v, want the copied og image", dup["og_image"])
+		t.Fatalf("duplicate og_image = %v, want the copied OG image", dup["og_image"])
 	}
 }

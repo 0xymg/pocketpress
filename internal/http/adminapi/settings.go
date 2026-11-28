@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/pocketpress/pocketpress/internal/content"
+	"github.com/pocketpress/pocketpress/internal/discovery"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
@@ -16,18 +17,20 @@ import (
 // preview_url_template are null (not "") when unset; cors_origins is always
 // an array.
 type settingsDTO struct {
+	AvailableLocales           []string `json:"available_locales"`
+	RequireReviewBeforePublish bool     `json:"require_review_before_publish"`
 	SiteName                   string   `json:"site_name"`
 	SiteURL                    string   `json:"site_url"`
 	AdminTitle                 string   `json:"admin_title"`
 	Locale                     string   `json:"locale"`
-	AvailableLocales           []string `json:"available_locales"`
 	Timezone                   string   `json:"timezone"`
 	DefaultAuthor              *string  `json:"default_author"`
 	CORSOrigins                []string `json:"cors_origins"`
 	PublicAPIEnabled           bool     `json:"public_api_enabled"`
 	PreviewURLTemplate         *string  `json:"preview_url_template"`
+	PostURLTemplate            *string  `json:"post_url_template"`
+	PageURLTemplate            *string  `json:"page_url_template"`
 	WebhookUserAgent           string   `json:"webhook_user_agent"`
-	RequireReviewBeforePublish bool     `json:"require_review_before_publish"`
 }
 
 func toSettingsDTO(s store.Settings) settingsDTO {
@@ -35,23 +38,20 @@ func toSettingsDTO(s store.Settings) settingsDTO {
 	if origins == nil {
 		origins = []string{}
 	}
-	locales := s.AvailableLocales
-	if locales == nil {
-		locales = []string{}
-	}
 	return settingsDTO{
-		SiteName:                   s.SiteName,
-		SiteURL:                    s.SiteURL,
-		AdminTitle:                 s.AdminTitle,
-		Locale:                     s.Locale,
-		AvailableLocales:           locales,
-		Timezone:                   s.Timezone,
-		DefaultAuthor:              stringPtrOrNil(s.DefaultAuthor),
-		CORSOrigins:                origins,
-		PublicAPIEnabled:           s.PublicAPIEnabled,
-		PreviewURLTemplate:         stringPtrOrNil(s.PreviewURLTemplate),
-		WebhookUserAgent:           s.WebhookUserAgent,
-		RequireReviewBeforePublish: s.RequireReviewBeforePublish,
+		AvailableLocales: s.AvailableLocales, RequireReviewBeforePublish: s.RequireReviewBeforePublish,
+		SiteName:           s.SiteName,
+		SiteURL:            s.SiteURL,
+		AdminTitle:         s.AdminTitle,
+		Locale:             s.Locale,
+		Timezone:           s.Timezone,
+		DefaultAuthor:      stringPtrOrNil(s.DefaultAuthor),
+		CORSOrigins:        origins,
+		PublicAPIEnabled:   s.PublicAPIEnabled,
+		PreviewURLTemplate: stringPtrOrNil(s.PreviewURLTemplate),
+		PostURLTemplate:    stringPtrOrNil(s.PostURLTemplate),
+		PageURLTemplate:    stringPtrOrNil(s.PageURLTemplate),
+		WebhookUserAgent:   s.WebhookUserAgent,
 	}
 }
 
@@ -59,9 +59,7 @@ func (h *Handler) writeSettings(w http.ResponseWriter, status int, s store.Setti
 	middleware.WriteJSON(w, status, map[string]settingsDTO{"settings": toSettingsDTO(s)})
 }
 
-// getSettings (GET /settings) returns the singleton settings row. Any
-// authenticated user may read it (editors need available_locales for the
-// post editor); PATCH remains owner-only.
+// getSettings (GET /settings, owner only) returns the singleton settings row.
 func (h *Handler) getSettings(w http.ResponseWriter, r *http.Request) {
 	s, err := store.GetSettings(r.Context(), h.db)
 	if errors.Is(err, store.ErrNotFound) {
@@ -192,6 +190,35 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if v, ok := raw["preview_url_template"]; ok {
+		applyPreviewURLTemplate(v, &s, fields)
+	}
+	for field, target := range map[string]*string{"post_url_template": &s.PostURLTemplate, "page_url_template": &s.PageURLTemplate} {
+		if v, ok := raw[field]; ok {
+			var template *string
+			if err := json.Unmarshal(v, &template); err != nil {
+				fields[field] = "URL template must be a string or null."
+			} else if template == nil || strings.TrimSpace(*template) == "" {
+				*target = ""
+			} else if err := discovery.ValidatePostURLTemplate(strings.TrimSpace(*template)); err != nil {
+				fields[field] = strings.Replace(err.Error(), "Post URL template", "URL template", 1)
+			} else {
+				*target = strings.TrimSpace(*template)
+			}
+		}
+	}
+	if s.PostURLTemplate != "" && s.PageURLTemplate != "" && !discovery.SameOrigin(s.PostURLTemplate, s.PageURLTemplate) {
+		fields["page_url_template"] = "Posts and pages in the same sitemap must share an origin."
+	}
+
+	if v, ok := raw["webhook_user_agent"]; ok {
+		if ua, bad := decodeString(v); bad {
+			fields["webhook_user_agent"] = "Webhook user agent must be a string."
+		} else {
+			s.WebhookUserAgent = strings.TrimSpace(ua)
+		}
+	}
+
 	if v, ok := raw["require_review_before_publish"]; ok {
 		var b bool
 		if err := json.Unmarshal(v, &b); err != nil {
@@ -212,7 +239,6 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 			s.WebhookUserAgent = strings.TrimSpace(ua)
 		}
 	}
-
 	if len(fields) > 0 {
 		h.validationError(w, fields)
 		return
@@ -299,6 +325,21 @@ func stringPtrOrNil(s string) *string {
 	return &s
 }
 
+// invalidCORSOrigin returns the first entry of origins that is not a bare
+// scheme://host[:port] origin (no path, query, fragment or userinfo), or ""
+// when they are all valid — the same shape a browser sends in the Origin
+// header, which the CORS allowlist compares against exactly.
+func invalidCORSOrigin(origins []string) string {
+	for _, o := range origins {
+		u, err := url.Parse(o)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return o
+		}
+	}
+	return ""
+}
+
 func normalizeSettingsLocale(raw string) (string, bool) {
 	return content.NormalizeLocale(raw)
 }
@@ -332,19 +373,4 @@ func localeListed(list []string, locale string) bool {
 
 func ensureLocaleListed(list []string, locale string) []string {
 	return content.EnsureLocaleInList(list, locale)
-}
-
-// invalidCORSOrigin returns the first entry of origins that is not a bare
-// scheme://host[:port] origin (no path, query, fragment or userinfo), or ""
-// when they are all valid — the same shape a browser sends in the Origin
-// header, which the CORS allowlist compares against exactly.
-func invalidCORSOrigin(origins []string) string {
-	for _, o := range origins {
-		u, err := url.Parse(o)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-			u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			return o
-		}
-	}
-	return ""
 }

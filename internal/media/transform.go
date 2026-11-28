@@ -2,309 +2,331 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
 	"io"
-	"log/slog"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/HugoSmits86/nativewebp"
 	"golang.org/x/image/draw"
 )
 
-// Transform query / fit / format limits. Absolute max dimension caps CPU and
-// memory for a single resize; quality only applies to JPEG output.
 const (
-	maxTransformDim    = 4096
-	defaultJPEGQuality = 82
-	minJPEGQuality     = 1
-	maxJPEGQuality     = 100
-	transformsSubdir   = "transforms"
+	maxVariantDimension = 2048
+	maxSourcePixels     = 16_000_000
+	maxSourceBytes      = 20 << 20
+	maxTransformWait    = 3 * time.Second
 )
 
-// Fit modes for on-demand image transforms.
-const (
-	FitContain = "contain" // aspect-preserving, fit inside the box (default)
-	FitCover   = "cover"   // aspect-preserving, fill the box (crop overflow)
-	FitFill    = "fill"    // stretch to exact width × height
+var (
+	ErrUnsupportedImage = errors.New("media: image format or animation cannot be transformed")
+	ErrImageTooLarge    = errors.New("media: source image exceeds transformation limits")
+	ErrInvalidImage     = errors.New("media: unable to decode source image")
+	ErrTransformBusy    = errors.New("media: image transformation slots exhausted")
 )
 
-// Output formats supported by transforms. WebP is accepted as an *upload*
-// source (decoded via golang.org/x/image/webp) but is not an encode target
-// in v0.2 — re-encode as jpeg or png instead.
-const (
-	FormatJPEG = "jpeg"
-	FormatPNG  = "png"
-)
-
-// Transform describes an on-demand resize / re-encode request applied when
-// serving GET /api/files/{id}/{name}.
-type Transform struct {
-	Width   int    // 0 = unset
-	Height  int    // 0 = unset
-	Fit     string // contain | cover | fill
-	Format  string // jpeg | png | "" (auto from source)
-	Quality int    // JPEG quality 1–100; 0 means defaultJPEGQuality
+// ImageOptions describes a bounding box and an optional output format. A
+// missing axis is bounded by maxVariantDimension. Zero value serves the original.
+type ImageOptions struct {
+	width   int
+	height  int
+	format  string
+	fit     string
+	quality int
 }
 
-// Active reports whether any transform parameter is set (so the original
-// bytes should not be streamed verbatim).
-func (t Transform) Active() bool {
-	return t.Width > 0 || t.Height > 0 || t.Format != ""
-}
-
-// ParseTransformQuery reads w / h / fit / fm / q from a file-serving query
-// string. Unknown or empty values for optional params are fine; invalid
-// values return a *ValidationError. Lone fit/q without w, h, or fm is
-// rejected so a typo can't silently no-op.
-func ParseTransformQuery(q url.Values) (Transform, error) {
-	rawW := strings.TrimSpace(q.Get("w"))
-	rawH := strings.TrimSpace(q.Get("h"))
-	rawFit := strings.TrimSpace(q.Get("fit"))
-	rawFM := strings.TrimSpace(q.Get("fm"))
-	rawQ := strings.TrimSpace(q.Get("q"))
-
-	hasAny := rawW != "" || rawH != "" || rawFit != "" || rawFM != "" || rawQ != ""
-	if !hasAny {
-		return Transform{}, nil
-	}
-
-	t := Transform{Fit: FitContain, Quality: defaultJPEGQuality}
-
-	if rawW != "" {
-		w, err := strconv.Atoi(rawW)
-		if err != nil || w < 1 || w > maxTransformDim {
-			return Transform{}, fieldError("w", fmt.Sprintf("Width must be an integer between 1 and %d.", maxTransformDim))
+// ParseImageOptions reads transformation parameters without interpreting
+// unrelated query parameters such as cache-busting values.
+func ParseImageOptions(query string) (ImageOptions, error) {
+	values := make(url.Values)
+	for part := range strings.SplitSeq(query, "&") {
+		rawName, rawValue, _ := strings.Cut(part, "=")
+		name, _ := url.QueryUnescape(rawName)
+		switch name {
+		case "width", "height", "format", "w", "h", "fm", "fit", "q":
+			switch name {
+			case "w":
+				name = "width"
+			case "h":
+				name = "height"
+			case "fm":
+				name = "format"
+			}
+			value, err := url.QueryUnescape(rawValue)
+			if err != nil {
+				return ImageOptions{}, fieldError(name, "Invalid query parameter encoding.")
+			}
+			values.Add(name, value)
 		}
-		t.Width = w
 	}
-	if rawH != "" {
-		h, err := strconv.Atoi(rawH)
-		if err != nil || h < 1 || h > maxTransformDim {
-			return Transform{}, fieldError("h", fmt.Sprintf("Height must be an integer between 1 and %d.", maxTransformDim))
+	var options ImageOptions
+	for _, dimension := range []struct {
+		name  string
+		value *int
+	}{{"width", &options.width}, {"height", &options.height}} {
+		raw, present := values[dimension.name]
+		if !present {
+			continue
 		}
-		t.Height = h
+		if len(raw) == 1 {
+			value, err := strconv.ParseUint(raw[0], 10, 16)
+			if err == nil && value >= 1 && value <= maxVariantDimension {
+				*dimension.value = int(value)
+				continue
+			}
+		}
+		return ImageOptions{}, fieldError(dimension.name, "Enter one integer from 1 to 2048.")
 	}
-
-	if rawFit != "" {
-		switch strings.ToLower(rawFit) {
-		case FitContain, FitCover, FitFill:
-			t.Fit = strings.ToLower(rawFit)
+	if raw, present := values["format"]; present {
+		if len(raw) == 1 {
+			switch strings.ToLower(raw[0]) {
+			case "jpg", "jpeg":
+				options.format = "jpeg"
+			case "png":
+				options.format = "png"
+			case "webp":
+				options.format = "webp"
+			}
+		}
+		if options.format == "" {
+			return ImageOptions{}, fieldError("format", "Choose jpeg, png or webp.")
+		}
+	}
+	if raw, found := values["fit"]; found {
+		if len(raw) != 1 {
+			return ImageOptions{}, fieldError("fit", "Choose one fit mode.")
+		}
+		switch raw[0] {
+		case "contain":
+		case "cover", "fill":
+			if options.width == 0 || options.height == 0 {
+				return ImageOptions{}, fieldError("fit", "This fit mode requires both dimensions.")
+			}
+			options.fit = raw[0]
 		default:
-			return Transform{}, fieldError("fit", "Fit must be one of: contain, cover, fill.")
+			return ImageOptions{}, fieldError("fit", "Choose contain, cover or fill.")
 		}
 	}
-
-	if rawFM != "" {
-		switch strings.ToLower(rawFM) {
-		case FormatJPEG, "jpg":
-			t.Format = FormatJPEG
-		case FormatPNG:
-			t.Format = FormatPNG
-		case "webp":
-			return Transform{}, fieldError("fm", "WebP output is not supported; use jpeg or png.")
-		default:
-			return Transform{}, fieldError("fm", "Format must be one of: jpeg, png.")
+	if raw, found := values["q"]; found {
+		if len(raw) != 1 {
+			return ImageOptions{}, fieldError("q", "Choose one JPEG quality.")
 		}
-	}
-
-	if rawQ != "" {
-		qq, err := strconv.Atoi(rawQ)
-		if err != nil || qq < minJPEGQuality || qq > maxJPEGQuality {
-			return Transform{}, fieldError("q", fmt.Sprintf("Quality must be an integer between %d and %d.", minJPEGQuality, maxJPEGQuality))
+		q, err := strconv.Atoi(raw[0])
+		if err != nil || q < 1 || q > 100 {
+			return ImageOptions{}, fieldError("q", "Enter an integer from 1 to 100.")
 		}
-		t.Quality = qq
+		options.quality = q
 	}
-
-	if !t.Active() {
-		return Transform{}, fieldError("w", "At least one of w, h, or fm is required to transform an image.")
+	if (values.Has("fit") || values.Has("q")) && options.width == 0 && options.height == 0 && options.format == "" {
+		return ImageOptions{}, fieldError("dimensions", "Choose a width, height or output format.")
 	}
-	if (t.Fit == FitCover || t.Fit == FitFill) && (t.Width == 0 || t.Height == 0) {
-		return Transform{}, fieldError("fit", "fit=cover and fit=fill require both w and h.")
-	}
-
-	return t, nil
+	return options, nil
 }
 
-// cacheKey builds a stable filesystem-safe key for a transform of one media
-// object. fileKey is included so a replace-under-same-id (not currently
-// supported, but cheap insurance) cannot serve a stale variant.
-func (t Transform) cacheKey(fileKey string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%s|%s|%d",
-		fileKey, t.Width, t.Height, t.Fit, t.Format, t.Quality)))
-	return hex.EncodeToString(sum[:16])
+func (o ImageOptions) Requested() bool {
+	return o != (ImageOptions{})
 }
 
-// applyTransform decodes src, resizes per t, and encodes to the chosen
-// format. srcMime hints the auto format when t.Format is empty.
-func applyTransform(src []byte, srcMime string, t Transform) (out []byte, mime string, err error) {
-	img, _, err := image.Decode(bytes.NewReader(src))
+// ImageVariant contains the encoded, read-only bytes and their HTTP metadata.
+type ImageVariant struct {
+	Data []byte
+	MIME string
+	ETag string
+}
+
+func (s *Service) Transform(ctx context.Context, id string, options ImageOptions) (ImageVariant, error) {
+	m, err := s.Get(ctx, id)
 	if err != nil {
-		return nil, "", fmt.Errorf("decode image for transform: %w", err)
+		return ImageVariant{}, err
 	}
-
-	format := t.Format
-	if format == "" {
-		format = autoFormat(srcMime)
-	}
-	t.Format = format
-	if t.Quality <= 0 {
-		t.Quality = defaultJPEGQuality
-	}
-	if t.Fit == "" {
-		t.Fit = FitContain
-	}
-
-	resized := resizeImage(img, t)
-	var buf bytes.Buffer
-	switch format {
-	case FormatPNG:
-		if err := png.Encode(&buf, resized); err != nil {
-			return nil, "", fmt.Errorf("encode png: %w", err)
-		}
-		mime = "image/png"
+	switch m.Mime {
+	case "image/jpeg", "image/png", "image/webp":
 	default:
-		if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: t.Quality}); err != nil {
-			return nil, "", fmt.Errorf("encode jpeg: %w", err)
-		}
-		mime = "image/jpeg"
+		return ImageVariant{}, ErrUnsupportedImage
 	}
-	return buf.Bytes(), mime, nil
-}
-
-func autoFormat(srcMime string) string {
-	switch srcMime {
-	case "image/png", "image/gif":
-		return FormatPNG
+	if m.Size > maxSourceBytes {
+		return ImageVariant{}, ErrImageTooLarge
+	}
+	if options.format == "" {
+		options.format = strings.TrimPrefix(m.Mime, "image/")
+	}
+	key := variantKey{fileKey: m.FileKey, options: options}
+	if cached, ok := s.variants.get(key); ok {
+		return cached, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageVariant{}, err
+	}
+	// Allow normal bursts (for example a blog grid with several cold images)
+	// while bounding the number of requests waiting to start a decode.
+	select {
+	case s.transformJobs <- struct{}{}:
+		defer func() { <-s.transformJobs }()
 	default:
-		// JPEG and WebP sources default to JPEG; callers who need alpha
-		// from a WebP can pass fm=png explicitly.
-		return FormatJPEG
+		return ImageVariant{}, ErrTransformBusy
 	}
-}
-
-func resizeImage(src image.Image, t Transform) image.Image {
-	sb := src.Bounds()
-	sw, sh := sb.Dx(), sb.Dy()
-	if sw < 1 || sh < 1 {
-		return src
+	wait := time.NewTimer(maxTransformWait)
+	defer wait.Stop()
+	select {
+	case s.transforms <- struct{}{}:
+		defer func() { <-s.transforms }()
+	case <-ctx.Done():
+		return ImageVariant{}, ctx.Err()
+	case <-wait.C:
+		return ImageVariant{}, ErrTransformBusy
 	}
-
-	tw, th := t.Width, t.Height
-	// No upscale: never exceed the source dimensions.
-	if tw > sw {
-		tw = sw
+	if cached, ok := s.variants.get(key); ok {
+		return cached, nil
 	}
-	if th > sh {
-		th = sh
-	}
-	if tw == 0 && th == 0 {
-		return src
-	}
-
-	// Single target dimension: scale proportionally (float math so a 4×3
-	// image with w=2 becomes 2×2-ish / 2×1.5→2×2 rounded, not truncated).
-	if tw == 0 || th == 0 {
-		var scale float64
-		if tw == 0 {
-			scale = float64(th) / float64(sh)
-		} else {
-			scale = float64(tw) / float64(sw)
-		}
-		rw := max(1, int(float64(sw)*scale+0.5))
-		rh := max(1, int(float64(sh)*scale+0.5))
-		dst := image.NewRGBA(image.Rect(0, 0, rw, rh))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), src, sb, draw.Over, nil)
-		return dst
-	}
-
-	fit := t.Fit
-	if fit == "" {
-		fit = FitContain
-	}
-
-	switch fit {
-	case FitFill:
-		dst := image.NewRGBA(image.Rect(0, 0, tw, th))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), src, sb, draw.Over, nil)
-		return dst
-	case FitCover:
-		scale := float64(tw) / float64(sw)
-		if float64(th)/float64(sh) > scale {
-			scale = float64(th) / float64(sh)
-		}
-		rw := max(1, int(float64(sw)*scale+0.5))
-		rh := max(1, int(float64(sh)*scale+0.5))
-		tmp := image.NewRGBA(image.Rect(0, 0, rw, rh))
-		draw.CatmullRom.Scale(tmp, tmp.Bounds(), src, sb, draw.Over, nil)
-		x0 := (rw - tw) / 2
-		y0 := (rh - th) / 2
-		dst := image.NewRGBA(image.Rect(0, 0, tw, th))
-		draw.Draw(dst, dst.Bounds(), tmp, image.Pt(x0, y0), draw.Src)
-		return dst
-	default: // contain
-		scale := float64(tw) / float64(sw)
-		if float64(th)/float64(sh) < scale {
-			scale = float64(th) / float64(sh)
-		}
-		rw := max(1, int(float64(sw)*scale+0.5))
-		rh := max(1, int(float64(sh)*scale+0.5))
-		dst := image.NewRGBA(image.Rect(0, 0, rw, rh))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), src, sb, draw.Over, nil)
-		return dst
-	}
-}
-
-// Transformed is the result of Service.OpenTransformed: encoded bytes ready
-// to stream, with the response Content-Type.
-type Transformed struct {
-	Mime string
-	Size int64
-	Body io.ReadCloser
-}
-
-func (s *Service) transformCachePath(mediaID, key, ext string) string {
-	return filepath.Join(s.cacheDir, mediaID, key+ext)
-}
-
-func (s *Service) readTransformCache(path string) (io.ReadCloser, int64, error) {
-	f, err := os.Open(path)
+	rc, err := s.openStoredFile(ctx, m)
 	if err != nil {
-		return nil, 0, err
+		return ImageVariant{}, err
 	}
-	st, err := f.Stat()
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxSourceBytes+1))
 	if err != nil {
-		_ = f.Close()
-		return nil, 0, err
+		return ImageVariant{}, fmt.Errorf("read image for transformation: %w", err)
 	}
-	return f, st.Size(), nil
+	if len(data) > maxSourceBytes {
+		return ImageVariant{}, ErrImageTooLarge
+	}
+	variant, err := renderVariant(ctx, data, m.Mime, options)
+	if err != nil {
+		return ImageVariant{}, err
+	}
+	s.variants.put(key, variant)
+	return variant, nil
 }
 
-func (s *Service) writeTransformCache(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), localDirPerm); err != nil {
-		return err
+func renderVariant(ctx context.Context, data []byte, mime string, options ImageOptions) (ImageVariant, error) {
+	if sniffMime(data) != mime {
+		return ImageVariant{}, ErrInvalidImage
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, localFilePerm); err != nil {
-		return err
+	if isAnimatedImage(data, mime) {
+		return ImageVariant{}, ErrUnsupportedImage
 	}
-	return os.Rename(tmp, path)
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || config.Width < 1 || config.Height < 1 {
+		return ImageVariant{}, ErrInvalidImage
+	}
+	if config.Width > maxSourcePixels/config.Height {
+		return ImageVariant{}, ErrImageTooLarge
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageVariant{}, err
+	}
+	source, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return ImageVariant{}, ErrInvalidImage
+	}
+	if mime == "image/jpeg" {
+		source = applyJPEGOrientation(source, data)
+	}
+	width, height := source.Bounds().Dx(), source.Bounds().Dy()
+	outWidth, outHeight := fitDimensions(width, height, options)
+	sourceRect := source.Bounds()
+	if options.fit != "" {
+		outWidth, outHeight = min(width, options.width), min(height, options.height)
+		if options.fit == "cover" {
+			if width*outHeight > height*outWidth {
+				cropWidth := max(1, height*outWidth/outHeight)
+				sourceRect.Min.X += (width - cropWidth) / 2
+				sourceRect.Max.X = sourceRect.Min.X + cropWidth
+			} else {
+				cropHeight := max(1, width*outHeight/outWidth)
+				sourceRect.Min.Y += (height - cropHeight) / 2
+				sourceRect.Max.Y = sourceRect.Min.Y + cropHeight
+			}
+		}
+	}
+	if outWidth != width || outHeight != height {
+		resized := image.NewNRGBA(image.Rect(0, 0, outWidth, outHeight))
+		draw.ApproxBiLinear.Scale(resized, resized.Bounds(), source, sourceRect, draw.Src, nil)
+		source = resized
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageVariant{}, err
+	}
+	var out bytes.Buffer
+	switch options.format {
+	case "jpeg":
+		if mime != "image/jpeg" {
+			flat := image.NewRGBA(image.Rect(0, 0, outWidth, outHeight))
+			draw.Draw(flat, flat.Bounds(), image.White, image.Point{}, draw.Src)
+			draw.Draw(flat, flat.Bounds(), source, source.Bounds().Min, draw.Over)
+			source = flat
+		}
+		quality := options.quality
+		if quality == 0 {
+			quality = 85
+		}
+		err = jpeg.Encode(&out, source, &jpeg.Options{Quality: quality})
+	case "png":
+		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+		err = encoder.Encode(&out, source)
+	case "webp":
+		err = nativewebp.Encode(&out, source, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
+	default:
+		return ImageVariant{}, fmt.Errorf("unexpected image output format %q", options.format)
+	}
+	if err != nil {
+		return ImageVariant{}, fmt.Errorf("encode image variant: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageVariant{}, err
+	}
+	return ImageVariant{
+		Data: out.Bytes(), MIME: "image/" + options.format,
+		ETag: fmt.Sprintf(`"%x"`, sha256.Sum256(out.Bytes())),
+	}, nil
 }
 
-func (s *Service) clearTransformCache(mediaID string) {
-	if s.cacheDir == "" || mediaID == "" {
-		return
+func fitDimensions(width, height int, options ImageOptions) (int, int) {
+	maxWidth, maxHeight := options.width, options.height
+	if maxWidth == 0 {
+		maxWidth = maxVariantDimension
 	}
-	dir := filepath.Join(s.cacheDir, mediaID)
-	if err := os.RemoveAll(dir); err != nil {
-		s.logger.Error("failed to clear transform cache",
-			slog.String("media_id", mediaID), slog.String("error", err.Error()))
+	if maxHeight == 0 {
+		maxHeight = maxVariantDimension
 	}
+	if width <= maxWidth && height <= maxHeight {
+		return width, height
+	}
+	// int64 keeps the products safe on 32-bit builds.
+	if int64(maxWidth)*int64(height) <= int64(maxHeight)*int64(width) {
+		return maxWidth, max(1, int((int64(height)*int64(maxWidth)+int64(width)/2)/int64(width)))
+	}
+	return max(1, int((int64(width)*int64(maxHeight)+int64(height)/2)/int64(height))), maxHeight
+}
+
+func isAnimatedImage(data []byte, mime string) bool {
+	switch mime {
+	case "image/png":
+		// APNG's animation-control chunk precedes the first image-data chunk.
+		for data = data[8:]; len(data) >= 12; {
+			switch string(data[4:8]) {
+			case "acTL":
+				return true
+			case "IDAT", "IEND":
+				return false
+			}
+			size := binary.BigEndian.Uint32(data[:4])
+			if uint64(size) > uint64(len(data)-12) {
+				return false
+			}
+			data = data[int(size)+12:]
+		}
+	case "image/webp":
+		return len(data) >= 30 && string(data[12:16]) == "VP8X" && data[20]&0x02 != 0
+	}
+	return false
 }

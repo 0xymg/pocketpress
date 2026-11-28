@@ -37,6 +37,11 @@ type testEnv struct {
 // (Secure cookie attribute) when true.
 func newTestEnv(t *testing.T, secureCookies bool) *testEnv {
 	t.Helper()
+	return newTestEnvWithSetupStorage(t, secureCookies, nil)
+}
+
+func newTestEnvWithSetupStorage(t *testing.T, secureCookies bool, drivers map[string]media.Driver) *testEnv {
+	t.Helper()
 
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)
@@ -53,14 +58,14 @@ func newTestEnv(t *testing.T, secureCookies bool) *testEnv {
 	}
 
 	handler := NewRouter(Config{
-		Logger:        discardLogger(),
-		Version:       "test",
-		DB:            st.DB(),
-		SecureCookies: secureCookies,
-		MediaDriver:   mediaDriver,
-		DataDir:       dataDir,
-		MaxUploadMB:   10,
-		AppSecret:     testAppSecret,
+		Logger:            discardLogger(),
+		Version:           "test",
+		DB:                st.DB(),
+		SecureCookies:     secureCookies,
+		MediaDriver:       mediaDriver,
+		SetupMediaDrivers: drivers,
+		MaxUploadMB:       10,
+		AppSecret:         testAppSecret,
 	})
 	srv := httptest.NewServer(handler)
 
@@ -75,6 +80,59 @@ func newTestEnv(t *testing.T, secureCookies bool) *testEnv {
 		_ = st.Close()
 	})
 	return env
+}
+
+func TestSetupStorageSelection(t *testing.T) {
+	alternate, err := media.NewLocalDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	drivers := map[string]media.Driver{media.DriverS3: alternate}
+	env := newTestEnvWithSetupStorage(t, false, drivers)
+	const setup = "/api/admin/v1/setup"
+
+	status := roadmapJSON(t, env.do(t, http.MethodGet, setup+"/status", nil), 200)
+	options := status["storage"].(map[string]any)
+	if options["default_driver"] != "local" || len(options["drivers"].([]any)) != 2 {
+		t.Fatalf("unexpected setup storage options: %v", options)
+	}
+
+	body := validSetupBody()
+	body["database_driver"] = "postgresql"
+	body["storage_driver"] = "unknown"
+	invalid := roadmapJSON(t, env.do(t, http.MethodPost, setup, body), 400)
+	fields := validationDetails(t, invalid)
+	if fields["database_driver"] == nil || fields["storage_driver"] == nil {
+		t.Fatalf("invalid setup selections were not rejected: %v", fields)
+	}
+
+	body["database_driver"] = "sqlite"
+	body["storage_driver"] = "s3"
+	roadmapJSON(t, env.do(t, http.MethodPost, setup, body), 201)
+	uploaded := env.createMedia(t, "cover.png", pngBytes(t))
+	id := uploaded["id"].(string)
+	row, err := store.GetMediaByID(t.Context(), env.db, id)
+	if err != nil || row.Storage != "s3" {
+		t.Fatalf("uploaded media uses %q: %v", row.Storage, err)
+	}
+	fallback, err := media.NewLocalDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewRouter(Config{Logger: discardLogger(), DB: env.db, MediaDriver: fallback, SetupMediaDrivers: drivers})
+	response := httptest.NewRecorder()
+	restarted.ServeHTTP(response, httptest.NewRequest(http.MethodGet, uploaded["url"].(string), nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("S3 media unavailable after rebuilding router: %d %s", response.Code, response.Body.String())
+	}
+	secondServer := httptest.NewServer(restarted)
+	defer secondServer.Close()
+	restartedEnv := &testEnv{srv: secondServer, client: env.client, db: env.db}
+	next := restartedEnv.createMedia(t, "next-cover.png", pngBytes(t))
+	row, err = store.GetMediaByID(t.Context(), env.db, next["id"].(string))
+	if err != nil || row.Storage != "s3" {
+		t.Fatalf("setup storage was not restored: got %q, error %v", row.Storage, err)
+	}
 }
 
 // do issues a request with the environment's cookie-jar client.

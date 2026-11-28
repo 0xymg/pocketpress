@@ -13,7 +13,7 @@
 <div
 	bind:this={ref}
 	data-slot="card"
-	class={cn('bg-card text-card-foreground rounded-[4px] border border-stone-100', className)}
+	class={cn('bg-card text-card-foreground rounded-xl border border-border', className)}
 	{...restProps}
 >
 	{@render children?.()}

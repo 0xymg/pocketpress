@@ -3,9 +3,12 @@ package adminapi
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/pocketpress/pocketpress/internal/agent"
 	"github.com/pocketpress/pocketpress/internal/content"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/store"
@@ -54,21 +57,20 @@ func toMediaRefDTO(m *store.Media) *mediaRefDTO {
 
 // postSummaryDTO is the frozen POST_SUMMARY shape (list rows and the base of
 // the full post).
-type translationRefDTO struct {
-	ID     string `json:"id"`
-	Locale string `json:"locale"`
-	Slug   string `json:"slug"`
-	Status string `json:"status"`
-}
-
 type postSummaryDTO struct {
+	Locale               string       `json:"locale"`
+	ReviewStatus         string       `json:"review_status"`
+	ReviewNote           string       `json:"review_note"`
+	ReviewedBy           *string      `json:"reviewed_by"`
+	ReviewedAt           *time.Time   `json:"reviewed_at"`
+	SubmittedForReviewAt *time.Time   `json:"submitted_for_review_at"`
+	Kind                 string       `json:"kind,omitempty"`
 	ID                   string       `json:"id"`
 	Title                string       `json:"title"`
 	Slug                 string       `json:"slug"`
 	Status               string       `json:"status"`
 	Excerpt              string       `json:"excerpt"`
 	Featured             bool         `json:"featured"`
-	Locale               string       `json:"locale"`
 	Author               authorDTO    `json:"author"`
 	Categories           []termRefDTO `json:"categories"`
 	Tags                 []termRefDTO `json:"tags"`
@@ -76,11 +78,6 @@ type postSummaryDTO struct {
 	OGImage              *mediaRefDTO `json:"og_image"`
 	ScheduledFor         *time.Time   `json:"scheduled_for"`
 	PublishedAt          *time.Time   `json:"published_at"`
-	ReviewStatus         string       `json:"review_status"`
-	ReviewNote           string       `json:"review_note"`
-	ReviewedBy           *string      `json:"reviewed_by"`
-	ReviewedAt           *time.Time   `json:"reviewed_at"`
-	SubmittedForReviewAt *time.Time   `json:"submitted_for_review_at"`
 	CreatedAt            time.Time    `json:"created_at"`
 	UpdatedAt            time.Time    `json:"updated_at"`
 }
@@ -90,77 +87,61 @@ type postSummaryDTO struct {
 // the server-sanitized HTML; the derived plain-text body (content_text) stays
 // internal and is never serialized.
 type postFullDTO struct {
-	postSummaryDTO
-	ContentJSON      string              `json:"content_json"`
-	ContentHTML      string              `json:"content_html"`
-	SEOTitle         string              `json:"seo_title"`
-	SEODescription   string              `json:"seo_description"`
-	CanonicalURL     string              `json:"canonical_url"`
 	TranslationGroup *string             `json:"translation_group"`
 	Translations     []translationRefDTO `json:"translations"`
 	Metadata         json.RawMessage     `json:"metadata"`
+	postSummaryDTO
+	CustomFields   json.RawMessage `json:"custom_fields,omitempty"`
+	ContentJSON    string          `json:"content_json"`
+	ContentHTML    string          `json:"content_html"`
+	SEOTitle       string          `json:"seo_title"`
+	SEODescription string          `json:"seo_description"`
+	NoIndex        bool            `json:"seo_noindex"`
+	CanonicalURL   string          `json:"canonical_url"`
 }
 
 func toPostSummaryDTO(p content.Post) postSummaryDTO {
-	locale := p.Row.Locale
-	if locale == "" {
-		locale = "en"
-	}
-	reviewStatus := p.Row.ReviewStatus
-	if reviewStatus == "" {
-		reviewStatus = store.ReviewStatusNone
+	kind := ""
+	if p.Row.Kind == store.PostKindPage {
+		kind = store.PostKindPage
 	}
 	return postSummaryDTO{
-		ID:                   p.Row.ID,
-		Title:                p.Row.Title,
-		Slug:                 p.Row.Slug,
-		Status:               p.Row.Status,
-		Excerpt:              p.Row.Excerpt,
-		Featured:             p.Row.Featured,
-		Locale:               locale,
-		Author:               authorDTO{ID: p.Author.ID, Name: p.Author.Name, Slug: p.Author.Slug},
-		Categories:           categoryRefs(p.Categories),
-		Tags:                 tagRefs(p.Tags),
-		CoverImage:           toMediaRefDTO(p.CoverImage),
-		OGImage:              toMediaRefDTO(p.OGImage),
-		ScheduledFor:         p.Row.ScheduledFor,
-		PublishedAt:          p.Row.PublishedAt,
-		ReviewStatus:         reviewStatus,
-		ReviewNote:           p.Row.ReviewNote,
-		ReviewedBy:           stringPtrOrNil(p.Row.ReviewedBy),
-		ReviewedAt:           p.Row.ReviewedAt,
-		SubmittedForReviewAt: p.Row.SubmittedForReviewAt,
-		CreatedAt:            p.Row.CreatedAt,
-		UpdatedAt:            p.Row.UpdatedAt,
+		Locale: p.Row.Locale, ReviewStatus: p.Row.ReviewStatus, ReviewNote: p.Row.ReviewNote, ReviewedBy: stringPtrOrNil(p.Row.ReviewedBy), ReviewedAt: p.Row.ReviewedAt, SubmittedForReviewAt: p.Row.SubmittedForReviewAt,
+		Kind:         kind,
+		ID:           p.Row.ID,
+		Title:        p.Row.Title,
+		Slug:         p.Row.Slug,
+		Status:       p.Row.Status,
+		Excerpt:      p.Row.Excerpt,
+		Featured:     p.Row.Featured,
+		Author:       authorDTO{ID: p.Author.ID, Name: p.Author.Name, Slug: p.Author.Slug},
+		Categories:   categoryRefs(p.Categories),
+		Tags:         tagRefs(p.Tags),
+		CoverImage:   toMediaRefDTO(p.CoverImage),
+		OGImage:      toMediaRefDTO(p.OGImage),
+		ScheduledFor: p.Row.ScheduledFor,
+		PublishedAt:  p.Row.PublishedAt,
+		CreatedAt:    p.Row.CreatedAt,
+		UpdatedAt:    p.Row.UpdatedAt,
 	}
 }
 
 func toPostFullDTO(p content.Post) postFullDTO {
 	translations := make([]translationRefDTO, 0, len(p.Translations))
 	for _, ref := range p.Translations {
-		translations = append(translations, translationRefDTO{
-			ID: ref.ID, Locale: ref.Locale, Slug: ref.Slug, Status: ref.Status,
-		})
+		translations = append(translations, translationRefDTO{ID: ref.ID, Locale: ref.Locale, Slug: ref.Slug, Status: ref.Status})
 	}
 	return postFullDTO{
-		postSummaryDTO:   toPostSummaryDTO(p),
-		ContentJSON:      p.Row.ContentJSON,
-		ContentHTML:      p.Row.ContentHTML,
-		SEOTitle:         p.Row.SEOTitle,
-		SEODescription:   p.Row.SEODescription,
-		CanonicalURL:     p.Row.CanonicalURL,
-		TranslationGroup: stringPtrOrNil(p.Row.TranslationGroup),
-		Translations:     translations,
-		Metadata:         metadataRaw(p.Row.Metadata),
+		TranslationGroup: stringPtrOrNil(p.Row.TranslationGroup), Translations: translations, Metadata: metadataRaw(p.Row.Metadata),
+		postSummaryDTO: toPostSummaryDTO(p),
+		CustomFields:   json.RawMessage(p.Row.CustomFields),
+		ContentJSON:    p.Row.ContentJSON,
+		ContentHTML:    p.Row.ContentHTML,
+		SEOTitle:       p.Row.SEOTitle,
+		SEODescription: p.Row.SEODescription,
+		NoIndex:        p.Row.NoIndex,
+		CanonicalURL:   p.Row.CanonicalURL,
 	}
-}
-
-// metadataRaw returns a JSON object for the metadata field (always at least {}).
-func metadataRaw(s string) json.RawMessage {
-	if s == "" {
-		return json.RawMessage("{}")
-	}
-	return json.RawMessage(s)
 }
 
 func categoryRefs(cats []store.Category) []termRefDTO {
@@ -188,6 +169,11 @@ func (h *Handler) writePostFull(w http.ResponseWriter, status int, p content.Pos
 // summaries plus pagination metadata.
 func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	kind := q.Get("kind")
+	if kind != "" && kind != store.PostKindPost && kind != store.PostKindPage {
+		h.handleContentError(w, &content.ValidationError{Fields: map[string]string{"kind": "Choose post or page."}}, "")
+		return
+	}
 
 	page := parsePositiveInt(q.Get("page"), 1)
 	perPage := parsePositiveInt(q.Get("per_page"), defaultPerPage)
@@ -199,46 +185,16 @@ func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 	// title | -title. Unknown values fall back to the default (-updated_at).
 	sortField, sortDesc := parsePostSort(q.Get("sort"))
 
-	localeFilter := ""
-	if raw := q.Get("locale"); raw != "" {
-		if normalized, ok := content.NormalizeLocale(raw); ok {
-			localeFilter = normalized
-		} else {
-			// Malformed locale → empty page.
-			middleware.WriteJSON(w, http.StatusOK, map[string]any{
-				"posts": []postSummaryDTO{},
-				"meta": map[string]int{
-					"page": page, "per_page": perPage, "total_items": 0, "total_pages": 0,
-				},
-			})
-			return
-		}
-	}
-
-	reviewStatus := q.Get("review_status")
-	switch reviewStatus {
-	case "", store.ReviewStatusNone, store.ReviewStatusPending, store.ReviewStatusApproved, store.ReviewStatusChangesRequested:
-	default:
-		// Unknown filter → empty page (same pattern as a malformed locale).
-		middleware.WriteJSON(w, http.StatusOK, map[string]any{
-			"posts": []postSummaryDTO{},
-			"meta": map[string]int{
-				"page": page, "per_page": perPage, "total_items": 0, "total_pages": 0,
-			},
-		})
-		return
-	}
-
 	result, err := h.content.ListPosts(r.Context(), content.PostListQuery{
-		Page:         page,
-		PerPage:      perPage,
-		Status:       q.Get("status"),
-		CategoryID:   q.Get("category"),
-		Locale:       localeFilter,
-		ReviewStatus: reviewStatus,
-		Search:       q.Get("search"),
-		Sort:         sortField,
-		SortDesc:     sortDesc,
+		Kind:   kind,
+		Locale: strings.ToLower(strings.TrimSpace(q.Get("locale"))), ReviewStatus: q.Get("review_status"),
+		Page:       page,
+		PerPage:    perPage,
+		Status:     q.Get("status"),
+		CategoryID: q.Get("category"),
+		Search:     q.Get("search"),
+		Sort:       sortField,
+		SortDesc:   sortDesc,
 	})
 	if err != nil {
 		h.serverError(w, err)
@@ -281,31 +237,39 @@ func parsePostSort(sort string) (store.PostSortField, bool) {
 // current user unless another author is given.
 func (h *Handler) createPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Title          string          `json:"title"`
-		Slug           *string         `json:"slug"`
-		Excerpt        string          `json:"excerpt"`
-		ContentJSON    string          `json:"content_json"`
-		ContentHTML    string          `json:"content_html"`
-		CoverImage     string          `json:"cover_image"`
-		Status         string          `json:"status"`
-		Author         string          `json:"author"`
-		Categories     []string        `json:"categories"`
-		Tags           []string        `json:"tags"`
-		Featured       bool            `json:"featured"`
-		SEOTitle       string          `json:"seo_title"`
-		SEODescription string          `json:"seo_description"`
-		CanonicalURL   string          `json:"canonical_url"`
-		OGImage        string          `json:"og_image"`
-		Locale         string          `json:"locale"`
-		TranslateOf    string          `json:"translate_of"`
-		Metadata       json.RawMessage `json:"metadata"`
+		CustomFields   content.CustomFields `json:"custom_fields"`
+		Kind           string               `json:"kind"`
+		Title          string               `json:"title"`
+		Slug           *string              `json:"slug"`
+		Excerpt        string               `json:"excerpt"`
+		ContentJSON    string               `json:"content_json"`
+		ContentHTML    string               `json:"content_html"`
+		CoverImage     string               `json:"cover_image"`
+		Status         string               `json:"status"`
+		Author         string               `json:"author"`
+		Categories     []string             `json:"categories"`
+		Tags           []string             `json:"tags"`
+		Featured       bool                 `json:"featured"`
+		SEOTitle       string               `json:"seo_title"`
+		SEODescription string               `json:"seo_description"`
+		NoIndex        bool                 `json:"seo_noindex"`
+		CanonicalURL   string               `json:"canonical_url"`
+		OGImage        string               `json:"og_image"`
+		Locale         string               `json:"locale"`
+		TranslateOf    string               `json:"translate_of"`
+		Metadata       json.RawMessage      `json:"metadata"`
 	}
 	if !h.decodePost(w, r, &req) {
 		return
 	}
 
 	user, _ := middleware.UserFromContext(r.Context())
+	if _, isAgent := content.AgentFromContext(r.Context()); isAgent {
+		req.Status = store.PostStatusDraft
+	}
 	p, err := h.content.CreatePost(r.Context(), content.PostCreateInput{
+		CustomFields:   req.CustomFields,
+		Kind:           req.Kind,
 		Title:          req.Title,
 		Slug:           req.Slug,
 		Excerpt:        req.Excerpt,
@@ -319,12 +283,11 @@ func (h *Handler) createPost(w http.ResponseWriter, r *http.Request) {
 		Featured:       req.Featured,
 		SEOTitle:       req.SEOTitle,
 		SEODescription: req.SEODescription,
+		NoIndex:        req.NoIndex,
 		CanonicalURL:   req.CanonicalURL,
-		OGImage:        req.OGImage,
-		Locale:         req.Locale,
-		TranslateOf:    req.TranslateOf,
-		Metadata:       string(req.Metadata),
-		CurrentUserID:  user.ID,
+		Locale:         req.Locale, TranslateOf: req.TranslateOf, Metadata: string(req.Metadata),
+		OGImage:       req.OGImage,
+		CurrentUserID: user.ID,
 	})
 	if err != nil {
 		h.handleContentError(w, err, "Post not found.")
@@ -346,38 +309,61 @@ func (h *Handler) getPost(w http.ResponseWriter, r *http.Request) {
 // updatePost (PATCH /posts/{id}) applies a partial update (running revision
 // logic).
 func (h *Handler) updatePost(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Title          *string          `json:"title"`
-		Slug           *string          `json:"slug"`
-		Excerpt        *string          `json:"excerpt"`
-		ContentJSON    *string          `json:"content_json"`
-		ContentHTML    *string          `json:"content_html"`
-		CoverImage     *string          `json:"cover_image"`
-		Status         *string          `json:"status"`
-		Author         *string          `json:"author"`
-		Categories     *[]string        `json:"categories"`
-		Tags           *[]string        `json:"tags"`
-		Featured       *bool            `json:"featured"`
-		SEOTitle       *string          `json:"seo_title"`
-		SEODescription *string          `json:"seo_description"`
-		CanonicalURL   *string          `json:"canonical_url"`
-		OGImage        *string          `json:"og_image"`
-		Locale         *string          `json:"locale"`
-		TranslateOf    *string          `json:"translate_of"`
-		Metadata       *json.RawMessage `json:"metadata"`
-	}
-	if !h.decodePost(w, r, &req) {
+	in, ok := h.readPostUpdate(w, r)
+	if !ok {
 		return
 	}
+	p, err := h.content.UpdatePost(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		h.handleContentError(w, err, "Post not found.")
+		return
+	}
+	h.writePostFull(w, http.StatusOK, p)
+}
 
-	var metadata *string
-	if req.Metadata != nil {
-		s := string(*req.Metadata)
-		metadata = &s
+func (h *Handler) readPostUpdate(w http.ResponseWriter, r *http.Request) (content.PostUpdateInput, bool) {
+	var req struct {
+		ExpectedStatus *string              `json:"expected_status"`
+		CustomFields   content.CustomFields `json:"custom_fields"`
+		Title          *string              `json:"title"`
+		Slug           *string              `json:"slug"`
+		Excerpt        *string              `json:"excerpt"`
+		ContentJSON    *string              `json:"content_json"`
+		ContentHTML    *string              `json:"content_html"`
+		CoverImage     *string              `json:"cover_image"`
+		Status         *string              `json:"status"`
+		Author         *string              `json:"author"`
+		Categories     *[]string            `json:"categories"`
+		Tags           *[]string            `json:"tags"`
+		Featured       *bool                `json:"featured"`
+		SEOTitle       *string              `json:"seo_title"`
+		SEODescription *string              `json:"seo_description"`
+		NoIndex        *bool                `json:"seo_noindex"`
+		CanonicalURL   *string              `json:"canonical_url"`
+		OGImage        *string              `json:"og_image"`
+		Locale         *string              `json:"locale"`
+		TranslateOf    *string              `json:"translate_of"`
+		Metadata       *json.RawMessage     `json:"metadata"`
+	}
+	if !h.decodePost(w, r, &req) {
+		return content.PostUpdateInput{}, false
 	}
 
 	user, _ := middleware.UserFromContext(r.Context())
-	p, err := h.content.UpdatePost(r.Context(), r.PathValue("id"), content.PostUpdateInput{
+	key, isAgent := content.AgentFromContext(r.Context())
+	if isAgent && req.ContentHTML != nil && req.ContentJSON == nil {
+		emptyDoc := "{}"
+		req.ContentJSON = &emptyDoc
+	}
+	var metadata *string
+	if req.Metadata != nil {
+		value := string(*req.Metadata)
+		metadata = &value
+	}
+	return content.PostUpdateInput{
+		ExpectedStatus: req.ExpectedStatus,
+		DraftOnly:      isAgent && !slices.Contains(key.Scopes, agent.Publish),
+		CustomFields:   req.CustomFields,
 		Title:          req.Title,
 		Slug:           req.Slug,
 		Excerpt:        req.Excerpt,
@@ -391,18 +377,12 @@ func (h *Handler) updatePost(w http.ResponseWriter, r *http.Request) {
 		Featured:       req.Featured,
 		SEOTitle:       req.SEOTitle,
 		SEODescription: req.SEODescription,
+		NoIndex:        req.NoIndex,
 		CanonicalURL:   req.CanonicalURL,
-		OGImage:        req.OGImage,
-		Locale:         req.Locale,
-		TranslateOf:    req.TranslateOf,
-		Metadata:       metadata,
-		CurrentUserID:  user.ID,
-	})
-	if err != nil {
-		h.handleContentError(w, err, "Post not found.")
-		return
-	}
-	h.writePostFull(w, http.StatusOK, p)
+		Locale:         req.Locale, TranslateOf: req.TranslateOf, Metadata: metadata,
+		OGImage:       req.OGImage,
+		CurrentUserID: user.ID,
+	}, true
 }
 
 // deletePost (DELETE /posts/{id}) removes a post (revisions and joins
@@ -441,4 +421,18 @@ func parsePositiveInt(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+type translationRefDTO struct {
+	ID     string `json:"id"`
+	Locale string `json:"locale"`
+	Slug   string `json:"slug"`
+	Status string `json:"status"`
+}
+
+func metadataRaw(s string) json.RawMessage {
+	if s == "" {
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(s)
 }

@@ -1,10 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$app/navigation', () => ({
-	goto: vi.fn()
-}));
-
 import { auth } from '$lib/auth.svelte';
 import Page from './+page.svelte';
 
@@ -13,11 +9,6 @@ const OWNER = {
 	name: 'Ada Lovelace',
 	email: 'ada@example.com',
 	role: 'owner' as const,
-	slug: 'ada-lovelace',
-	bio: '',
-	website: '',
-	location: '',
-	avatar: '',
 	active: true,
 	last_login_at: null,
 	created_at: '2024-01-01T00:00:00Z'
@@ -34,8 +25,7 @@ const POST_A = {
 	status: 'draft' as const,
 	excerpt: 'A calm little blog backend.',
 	featured: false,
-	locale: 'en',
-	author: { id: 'owner-1', name: 'Ada Lovelace', slug: 'ada-lovelace' },
+	author: { id: 'owner-1', name: 'Ada Lovelace' },
 	categories: [],
 	tags: [],
 	scheduled_for: null,
@@ -66,37 +56,13 @@ function routedFetch(overrides: {
 	duplicate?: () => ReturnType<typeof jsonResponse>;
 	delete?: () => ReturnType<typeof jsonResponse>;
 	categories?: () => ReturnType<typeof jsonResponse>;
-	importMarkdown?: () => ReturnType<typeof jsonResponse>;
-	importGhost?: () => ReturnType<typeof jsonResponse>;
-	importWordPress?: () => ReturnType<typeof jsonResponse>;
 }) {
 	return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		const method = (init?.method ?? 'GET').toUpperCase();
 
-		if (url.startsWith('/api/admin/v1/templates')) {
-			return jsonResponse(200, true, { templates: [] });
-		}
 		if (url.startsWith('/api/admin/v1/categories')) {
 			return (overrides.categories ?? (() => jsonResponse(200, true, { categories: [] })))();
-		}
-		if (method === 'POST' && url.includes('/import/markdown')) {
-			return (
-				overrides.importMarkdown ??
-				(() => jsonResponse(200, true, { imported: [], failed: [] }))
-			)();
-		}
-		if (method === 'POST' && url.includes('/import/ghost')) {
-			return (
-				overrides.importGhost ??
-				(() => jsonResponse(200, true, { imported: [], failed: [] }))
-			)();
-		}
-		if (method === 'POST' && url.includes('/import/wordpress')) {
-			return (
-				overrides.importWordPress ??
-				(() => jsonResponse(200, true, { imported: [], failed: [] }))
-			)();
 		}
 		if (method === 'POST' && url.includes('/duplicate')) {
 			return (overrides.duplicate ?? (() => jsonResponse(201, true, { post: POST_A })))();
@@ -148,114 +114,16 @@ describe('Posts list', () => {
 		expect(screen.getByRole('link', { name: 'New post' })).toHaveAttribute('href', '/posts/new');
 	});
 
-	it('imports Markdown files and refreshes the list', async () => {
-		const fetchMock = routedFetch({
-			importMarkdown: () =>
-				jsonResponse(200, true, {
-					imported: [{ filename: 'hello.md', post: { ...POST_A, id: 'post-imported', title: 'Imported' } }],
-					failed: []
-				})
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
+	it('opens both import links from the post actions menu', async () => {
+		vi.stubGlobal('fetch', routedFetch({}));
 		render(Page);
-		await waitFor(() => {
-			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
-		});
 
-		const fileInput = document.querySelector(
-			'input[type="file"][accept*=".md"]'
-		) as HTMLInputElement;
-		expect(fileInput).toBeTruthy();
+		expect(screen.queryByText('Import Markdown')).not.toBeInTheDocument();
+		const actions = screen.getByRole('button', { name: 'More post actions' });
+		await fireEvent.keyDown(actions, { key: 'Enter' });
 
-		const file = new File(['# Imported\n\nHi.\n'], 'hello.md', { type: 'text/markdown' });
-		await fireEvent.change(fileInput, { target: { files: [file] } });
-
-		await waitFor(() => {
-			expect(screen.getByText('Imported 1 post from Markdown.')).toBeInTheDocument();
-		});
-		const calledImport = fetchMock.mock.calls.some(
-			([reqUrl, init]) =>
-				String(reqUrl).includes('/posts/import/markdown') &&
-				(init as RequestInit | undefined)?.method === 'POST'
-		);
-		expect(calledImport).toBe(true);
-	});
-
-	it('imports a Ghost export and refreshes the list', async () => {
-		const fetchMock = routedFetch({
-			importGhost: () =>
-				jsonResponse(200, true, {
-					imported: [
-						{
-							source_key: 'hello-ghost',
-							post: { ...POST_A, id: 'post-ghost', title: 'Ghost Post' }
-						}
-					],
-					failed: []
-				})
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
-		render(Page);
-		await waitFor(() => {
-			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
-		});
-
-		const fileInput = document.querySelector(
-			'input[type="file"][accept*=".json"]'
-		) as HTMLInputElement;
-		const file = new File(['{"posts":[]}'], 'ghost.json', { type: 'application/json' });
-		await fireEvent.change(fileInput, { target: { files: [file] } });
-
-		await waitFor(() => {
-			expect(screen.getByText('Imported 1 post from Ghost.')).toBeInTheDocument();
-		});
-		expect(
-			fetchMock.mock.calls.some(
-				([reqUrl, init]) =>
-					String(reqUrl).includes('/posts/import/ghost') &&
-					(init as RequestInit | undefined)?.method === 'POST'
-			)
-		).toBe(true);
-	});
-
-	it('imports a WordPress export and refreshes the list', async () => {
-		const fetchMock = routedFetch({
-			importWordPress: () =>
-				jsonResponse(200, true, {
-					imported: [
-						{
-							source_key: 'hello-wp',
-							post: { ...POST_A, id: 'post-wp', title: 'WP Post' }
-						}
-					],
-					failed: []
-				})
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
-		render(Page);
-		await waitFor(() => {
-			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
-		});
-
-		const fileInput = document.querySelector(
-			'input[type="file"][accept*=".xml"]'
-		) as HTMLInputElement;
-		const file = new File(['<rss></rss>'], 'wordpress.xml', { type: 'text/xml' });
-		await fireEvent.change(fileInput, { target: { files: [file] } });
-
-		await waitFor(() => {
-			expect(screen.getByText('Imported 1 post from WordPress.')).toBeInTheDocument();
-		});
-		expect(
-			fetchMock.mock.calls.some(
-				([reqUrl, init]) =>
-					String(reqUrl).includes('/posts/import/wordpress') &&
-					(init as RequestInit | undefined)?.method === 'POST'
-			)
-		).toBe(true);
+		expect(await screen.findByRole('menuitem', { name: 'Import Markdown' })).toHaveAttribute('href', '/posts/import');
+		expect(screen.getByRole('menuitem', { name: 'Import Ghost or WordPress' })).toHaveAttribute('href', '/posts/import/export');
 	});
 
 	it('requests status=draft when the status filter changes', async () => {
@@ -267,7 +135,7 @@ describe('Posts list', () => {
 			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
 		});
 
-		await fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Drafts' }));
 
 		await waitFor(() => {
 			const calledWithStatus = fetchMock.mock.calls.some(([reqUrl]) =>
@@ -332,6 +200,32 @@ describe('Posts list', () => {
 		);
 	});
 
+	it('keeps the latest search result when an older request finishes later', async () => {
+		let releaseOld = () => {};
+		const old = new Promise<ReturnType<typeof jsonResponse>>((resolve) => {
+			releaseOld = () => resolve(jsonResponse(200, true, defaultPostsResponse()));
+		});
+		const fallback = routedFetch({});
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).includes('search=first')) return old;
+			if (String(input).includes('search=second')) {
+				return jsonResponse(200, true, { ...defaultPostsResponse(), posts: [POST_B] });
+			}
+			return fallback(input);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+		await screen.findByText(POST_A.title);
+		const search = screen.getByLabelText('Search');
+		await fireEvent.input(search, { target: { value: 'first' } });
+		await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('search=first'))).toBe(true));
+		await fireEvent.input(search, { target: { value: 'second' } });
+		await screen.findByText(POST_B.title);
+		releaseOld();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByText(POST_A.title)).not.toBeInTheDocument();
+	});
+
 	it('duplicates a post and refreshes the list', async () => {
 		const fetchMock = routedFetch({});
 		vi.stubGlobal('fetch', fetchMock);
@@ -385,9 +279,9 @@ describe('Posts list', () => {
 			expect(screen.getByText('Announcing PocketPress')).toBeInTheDocument();
 		});
 
-		const statusSelect = screen.getByLabelText('Status') as HTMLSelectElement;
-		const optionValues = Array.from(statusSelect.options).map((option) => option.value);
-		expect(optionValues).toEqual(['all', 'draft', 'scheduled', 'published', 'archived']);
+		for (const name of ['All', 'Drafts', 'Scheduled', 'Published', 'Archived']) {
+			expect(screen.getByRole('button', { name })).toHaveAttribute('aria-pressed', String(name === 'All'));
+		}
 	});
 
 	it('shows distinct status badges for scheduled/published, and a scheduled date only for scheduled posts', async () => {

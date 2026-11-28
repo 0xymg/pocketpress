@@ -21,7 +21,7 @@ const MEDIA_ITEM = {
 };
 
 function defaultFetchMock() {
-	return vi.fn(async () =>
+	return vi.fn(async (path: RequestInfo | URL) => String(path).endsWith('/media-folders') ? jsonResponse(200, true, { folders: [] }) :
 		jsonResponse(200, true, {
 			media: [MEDIA_ITEM],
 			meta: { page: 1, per_page: 40, total_items: 1, total_pages: 1 }

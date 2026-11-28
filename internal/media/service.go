@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -51,40 +50,57 @@ var allowedExtensions = map[string]string{
 // internal/http/adminapi call it; no validation or storage decision is made
 // there.
 type Service struct {
-	db          *sql.DB
-	driver      Driver
-	storageName string
-	logger      *slog.Logger
-	maxUploadMB int
-	// cacheDir is <PP_DATA_DIR>/transforms: on-demand resize/re-encode
-	// variants are cached here regardless of whether originals live on
-	// local disk or S3. Empty disables the disk cache (transforms still
-	// work; each request re-encodes).
-	cacheDir string
+	db            *sql.DB
+	driver        Driver
+	storageName   string
+	setupDrivers  map[string]Driver
+	logger        *slog.Logger
+	maxUploadMB   int
+	transforms    chan struct{}
+	transformJobs chan struct{}
+	variants      variantCache
+}
+
+// SetSetupDrivers supplies additional deployment-configured storage drivers
+// before the service starts handling requests.
+func (s *Service) SetSetupDrivers(drivers map[string]Driver) {
+	s.setupDrivers = drivers
+}
+
+func (s *Service) SetupStorageOptions() (string, []string) {
+	available := make([]string, 0, 2)
+	for _, name := range []string{DriverLocal, DriverS3} {
+		if s.storageDriver(name) != nil {
+			available = append(available, name)
+		}
+	}
+	return s.storageName, available
+}
+
+func (s *Service) storageDriver(name string) Driver {
+	if name == s.storageName {
+		return s.driver
+	}
+	return s.setupDrivers[name]
 }
 
 // NewService builds a media Service. maxUploadMB <= 0 falls back to
-// defaultMaxUploadMB. dataDir is PP_DATA_DIR; the transform cache is rooted
-// at <dataDir>/transforms (created lazily on first transform). An empty
-// dataDir disables disk caching.
-func NewService(db *sql.DB, driver Driver, maxUploadMB int, dataDir string, logger *slog.Logger) *Service {
+// defaultMaxUploadMB.
+func NewService(db *sql.DB, driver Driver, maxUploadMB int, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	if maxUploadMB <= 0 {
 		maxUploadMB = defaultMaxUploadMB
 	}
-	cacheDir := ""
-	if strings.TrimSpace(dataDir) != "" {
-		cacheDir = filepath.Join(dataDir, transformsSubdir)
-	}
 	return &Service{
-		db:          db,
-		driver:      driver,
-		storageName: storageName(driver),
-		logger:      logger,
-		maxUploadMB: maxUploadMB,
-		cacheDir:    cacheDir,
+		db:            db,
+		driver:        driver,
+		storageName:   storageName(driver),
+		logger:        logger,
+		maxUploadMB:   maxUploadMB,
+		transforms:    make(chan struct{}, 2),
+		transformJobs: make(chan struct{}, 32),
 	}
 }
 
@@ -103,6 +119,7 @@ func (s *Service) MaxUploadMB() int {
 // UploadInput is the resolved multipart upload the HTTP layer hands to
 // Upload after extracting the "file" form field.
 type UploadInput struct {
+	FolderID string
 	// Filename is the client-supplied original filename (used for the
 	// extension check and stored verbatim as media.original_name).
 	Filename string
@@ -119,6 +136,9 @@ type UploadInput struct {
 // responsible for enforcing the overall request size cap (MaxUploadBytes)
 // before Reader is handed here.
 func (s *Service) Upload(ctx context.Context, in UploadInput) (store.Media, error) {
+	if err := checkDestination(ctx, s.db, in.FolderID); err != nil {
+		return store.Media{}, err
+	}
 	ext := strings.ToLower(filepath.Ext(in.Filename))
 	expectedMime, ok := allowedExtensions[ext]
 	if !ok {
@@ -154,20 +174,32 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (store.Media, erro
 	}
 	key := storageKey(id, ext)
 
-	if err := s.driver.Save(ctx, key, bytes.NewReader(data), int64(len(data)), sniffed); err != nil {
+	name, err := store.GetSetupStorageDriver(ctx, s.db)
+	if err != nil {
+		return store.Media{}, err
+	}
+	if name == "" {
+		name = s.storageName
+	}
+	driver := s.storageDriver(name)
+	if driver == nil {
+		return store.Media{}, fmt.Errorf("media storage driver %q is unavailable", name)
+	}
+	if err := driver.Save(ctx, key, bytes.NewReader(data), int64(len(data)), sniffed); err != nil {
 		return store.Media{}, fmt.Errorf("save uploaded file: %w", err)
 	}
 
 	m, err := store.CreateMedia(ctx, s.db, store.NewMedia{
 		ID:           id,
 		FileKey:      key,
+		FolderID:     in.FolderID,
 		OriginalName: in.Filename,
 		Mime:         sniffed,
 		Size:         int64(len(data)),
 		Width:        &width,
 		Height:       &height,
 		Alt:          "",
-		Storage:      s.storageName,
+		Storage:      name,
 		UploadedBy:   in.UploaderID,
 	})
 	if err != nil {
@@ -175,7 +207,7 @@ func (s *Service) Upload(ctx context.Context, in UploadInput) (store.Media, erro
 		// clean it up so a retry doesn't strand an orphan object under a
 		// key nothing will ever reference again (the key embeds a fresh id
 		// each attempt).
-		if delErr := s.driver.Delete(ctx, key); delErr != nil {
+		if delErr := driver.Delete(ctx, key); delErr != nil {
 			s.logger.Error("failed to roll back orphaned upload after insert failure",
 				slog.String("key", key), slog.String("error", delErr.Error()))
 		}
@@ -225,9 +257,11 @@ func newMediaID() (string, error) {
 // ListQuery is the resolved (already clamped/normalized by the handler)
 // query for List.
 type ListQuery struct {
-	Page    int
-	PerPage int
-	Search  string // "" = no filter; case-insensitive original_name substring
+	FolderID *string
+	Sort     store.MediaSort
+	Page     int
+	PerPage  int
+	Search   string // "" = no filter; case-insensitive original_name substring
 }
 
 // ListResult is a page of media plus its pagination metadata.
@@ -239,15 +273,16 @@ type ListResult struct {
 	TotalPages int
 }
 
-// List returns one page of media, newest first, optionally filtered by q.Search.
+// List returns one page of the matching library files in the requested order.
 func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
-	total, err := store.CountMedia(ctx, s.db, q.Search)
+	filter := store.MediaFilter{Search: q.Search, FolderID: q.FolderID, Sort: q.Sort}
+	total, err := store.CountMedia(ctx, s.db, filter)
 	if err != nil {
 		return ListResult{}, err
 	}
 
 	offset := (q.Page - 1) * q.PerPage
-	items, err := store.ListMedia(ctx, s.db, q.Search, q.PerPage, offset)
+	items, err := store.ListMedia(ctx, s.db, filter, q.PerPage, offset)
 	if err != nil {
 		return ListResult{}, err
 	}
@@ -282,35 +317,47 @@ func (s *Service) UpdateAlt(ctx context.Context, id, alt string) (store.Media, e
 }
 
 // Delete removes a media row and its stored file. It refuses (ErrMediaInUse)
-// when the media is still referenced by a post's cover_image or og_image.
+// when content or a custom field default still references the media.
 // Returns store.ErrNotFound for an unknown id.
 //
 // The DB row is deleted before the stored file: if the driver delete then
 // fails, the result is an orphaned file (harmless, cleanable later) rather
 // than a DB row pointing at a file that silently vanished.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	m, err := store.GetMediaByID(ctx, s.db, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	m, err := store.GetMediaByID(ctx, tx, id)
 	if err != nil {
 		return err
 	}
 
-	inUse, err := store.MediaInUse(ctx, s.db, id)
+	inUse, err := store.MediaInUse(ctx, tx, id)
 	if err != nil {
 		return err
 	}
 	if inUse {
 		return ErrMediaInUse
 	}
+	driver := s.storageDriver(m.Storage)
+	if driver == nil {
+		return fmt.Errorf("media storage driver %q is unavailable", m.Storage)
+	}
 
-	if err := store.DeleteMedia(ctx, s.db, id); err != nil {
+	if err := store.DeleteMedia(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 
-	if err := s.driver.Delete(ctx, m.FileKey); err != nil {
+	if err := driver.Delete(ctx, m.FileKey); err != nil {
 		s.logger.Error("failed to delete stored media file",
 			slog.String("media_id", id), slog.String("error", err.Error()))
 	}
-	s.clearTransformCache(id)
 
 	s.logger.Info("media deleted", slog.String("media_id", id))
 	return nil
@@ -326,84 +373,17 @@ func (s *Service) Open(ctx context.Context, id string) (store.Media, io.ReadClos
 		return store.Media{}, nil, err
 	}
 
-	rc, err := s.driver.Open(ctx, m.FileKey)
+	rc, err := s.openStoredFile(ctx, m)
 	if err != nil {
 		return store.Media{}, nil, err
 	}
 	return m, rc, nil
 }
 
-// OpenTransformed opens media id and returns either the original bytes (when
-// t is inactive) or a resized/re-encoded variant. Cached variants live under
-// <dataDir>/transforms/{id}/. The caller must Close Transformed.Body.
-func (s *Service) OpenTransformed(ctx context.Context, id string, t Transform) (store.Media, Transformed, error) {
-	m, err := store.GetMediaByID(ctx, s.db, id)
-	if err != nil {
-		return store.Media{}, Transformed{}, err
+func (s *Service) openStoredFile(ctx context.Context, m store.Media) (io.ReadCloser, error) {
+	driver := s.storageDriver(m.Storage)
+	if driver == nil {
+		return nil, fmt.Errorf("media storage driver %q is unavailable", m.Storage)
 	}
-
-	if !t.Active() {
-		rc, err := s.driver.Open(ctx, m.FileKey)
-		if err != nil {
-			return store.Media{}, Transformed{}, err
-		}
-		return m, Transformed{Mime: m.Mime, Size: m.Size, Body: rc}, nil
-	}
-
-	// Resolve auto format before the cache key so fm="" and the chosen
-	// default share one cache entry.
-	resolved := t
-	if resolved.Format == "" {
-		resolved.Format = autoFormat(m.Mime)
-	}
-	if resolved.Quality <= 0 {
-		resolved.Quality = defaultJPEGQuality
-	}
-	if resolved.Fit == "" {
-		resolved.Fit = FitContain
-	}
-
-	mime, ext := "image/jpeg", ".jpg"
-	if resolved.Format == FormatPNG {
-		mime, ext = "image/png", ".png"
-	}
-
-	cachePath := ""
-	if s.cacheDir != "" {
-		cachePath = s.transformCachePath(m.ID, resolved.cacheKey(m.FileKey), ext)
-		if rc, size, err := s.readTransformCache(cachePath); err == nil {
-			return m, Transformed{Mime: mime, Size: size, Body: rc}, nil
-		} else if !os.IsNotExist(err) {
-			s.logger.Error("failed to read transform cache",
-				slog.String("media_id", id), slog.String("error", err.Error()))
-		}
-	}
-
-	rc, err := s.driver.Open(ctx, m.FileKey)
-	if err != nil {
-		return store.Media{}, Transformed{}, err
-	}
-	src, err := io.ReadAll(rc)
-	_ = rc.Close()
-	if err != nil {
-		return store.Media{}, Transformed{}, fmt.Errorf("read media for transform: %w", err)
-	}
-
-	out, outMime, err := applyTransform(src, m.Mime, resolved)
-	if err != nil {
-		return store.Media{}, Transformed{}, err
-	}
-
-	if cachePath != "" {
-		if err := s.writeTransformCache(cachePath, out); err != nil {
-			s.logger.Error("failed to write transform cache",
-				slog.String("media_id", id), slog.String("error", err.Error()))
-		}
-	}
-
-	return m, Transformed{
-		Mime: outMime,
-		Size: int64(len(out)),
-		Body: io.NopCloser(bytes.NewReader(out)),
-	}, nil
+	return driver.Open(ctx, m.FileKey)
 }

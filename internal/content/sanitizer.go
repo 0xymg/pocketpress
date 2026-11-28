@@ -8,7 +8,7 @@ import "github.com/microcosm-cc/bluemonday"
 // The editor (Lexical, client side) exports HTML that the server never
 // trusts: it is filtered here to a small, fixed set of formatting elements
 // and attributes before it is stored or served. Everything not explicitly
-// allowed — script/iframe/style/span/div/table, class/style/id/data-*
+// allowed — script/iframe/style/span/div/table, arbitrary styles, class/id/data-*
 // attributes, dangerous URL schemes — is stripped.
 var sanitizePolicy = buildSanitizePolicy()
 
@@ -41,6 +41,10 @@ func buildSanitizePolicy() *bluemonday.Policy {
 	// /api/files/... URL); data: URIs are rejected.
 	p.AllowAttrs("src", "alt").OnElements("img")
 	p.AllowAttrs("width", "height").Matching(bluemonday.Integer).OnElements("img")
+	p.AllowStyles("display").MatchingEnum("block").OnElements("img")
+	p.AllowStyles("margin-left", "margin-right").MatchingEnum("0", "0px", "auto").OnElements("img")
+	p.AllowStyles("max-width").MatchingEnum("100%").OnElements("img")
+	p.AllowStyles("height").MatchingEnum("auto").OnElements("img")
 
 	// URL policy shared by <a href> and <img src>: only http, https and
 	// mailto schemes, plus relative URLs. RequireParseableURLs drops anything

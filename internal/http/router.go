@@ -10,14 +10,16 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/pocketpress/pocketpress/internal/apikey"
 	"github.com/pocketpress/pocketpress/internal/auth"
+	"github.com/pocketpress/pocketpress/internal/captcha"
 	"github.com/pocketpress/pocketpress/internal/content"
+	"github.com/pocketpress/pocketpress/internal/forms"
 	"github.com/pocketpress/pocketpress/internal/http/adminapi"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
 	"github.com/pocketpress/pocketpress/internal/http/publicapi"
+	"github.com/pocketpress/pocketpress/internal/invitemail"
 	"github.com/pocketpress/pocketpress/internal/media"
 	"github.com/pocketpress/pocketpress/internal/preview"
 	"github.com/pocketpress/pocketpress/internal/webhook"
@@ -25,6 +27,7 @@ import (
 
 // Config holds the dependencies NewRouter needs to build the handler.
 type Config struct {
+	FormCaptcha *captcha.Verifier
 	// Logger is the structured logger threaded through middleware and
 	// handlers.
 	Logger *slog.Logger
@@ -34,7 +37,8 @@ type Config struct {
 
 	// DB is the open SQLite handle the admin API's auth service uses. It is
 	// created by app.Serve after migrations run, then passed here.
-	DB *sql.DB
+	DB            *sql.DB
+	SetupDatabase auth.DatabaseSetup
 
 	// SecureCookies marks session cookies Secure (HTTPS-only). It is true
 	// in production.
@@ -45,7 +49,8 @@ type Config struct {
 	// PP_STORAGE_DRIVER and friends before the server starts (see
 	// cmd/pocketpress), so an S3 misconfiguration fails fast at startup
 	// rather than on the first upload.
-	MediaDriver media.Driver
+	MediaDriver       media.Driver
+	SetupMediaDrivers map[string]media.Driver
 
 	// DataDir is PP_DATA_DIR. The media service roots its on-demand
 	// transform cache at <DataDir>/transforms.
@@ -84,6 +89,8 @@ type Config struct {
 	// terminated at a reverse proxy (PocketPress then sees plain HTTP, but an
 	// https PublicURL signals the edge is HTTPS).
 	PublicURL string
+
+	InvitationMailer invitemail.Mailer
 
 	// TrustedProxies is the reverse-proxy allowlist (PP_TRUSTED_PROXIES) whose
 	// X-Forwarded-For header the login rate limiter honors when resolving the
@@ -140,7 +147,8 @@ func Build(cfg Config) *Server {
 
 	authService := auth.NewService(cfg.DB, cfg.Logger)
 	contentService := content.NewService(cfg.DB, cfg.Logger)
-	mediaService := media.NewService(cfg.DB, cfg.MediaDriver, cfg.MaxUploadMB, cfg.DataDir, cfg.Logger)
+	mediaService := media.NewService(cfg.DB, cfg.MediaDriver, cfg.MaxUploadMB, cfg.Logger)
+	mediaService.SetSetupDrivers(cfg.SetupMediaDrivers)
 	previewTokens := preview.New(cfg.AppSecret)
 
 	// Webhook subsystem: the dispatcher becomes the content service's event
@@ -153,11 +161,21 @@ func Build(cfg Config) *Server {
 	worker := webhook.NewWorker(cfg.DB, cipher, webhook.NewDeliveryClient(cfg.Production), cfg.Logger)
 	keyService := apikey.NewService(cfg.DB, cfg.Logger)
 
-	adminapi.New(authService, contentService, mediaService, webhookService, keyService, cfg.DB, previewTokens, cfg.Logger, cfg.SecureCookies).Register(mux)
+	formService := forms.NewService(cfg.DB)
+	trustedProxies := middleware.ParseTrustedProxies(cfg.TrustedProxies)
+	admin := adminapi.New(authService, contentService, formService, mediaService, webhookService, cfg.DB, previewTokens, cfg.Logger, cfg.SecureCookies)
+	admin.SetAPIKeys(keyService)
+	admin.SetFormCaptcha(cfg.FormCaptcha)
+	admin.SetSetupDatabase(cfg.SetupDatabase)
+	admin.SetInvitationDelivery(cfg.PublicURL, cfg.InvitationMailer)
+	admin.Register(mux)
 
 	// The public API is registered before the /api/ 404 catch-all below so
 	// its explicit /api/v1/* routes take precedence over it.
-	publicapi.New(contentService, keyService, cfg.DB, previewTokens, cfg.Logger).Register(mux)
+	public := publicapi.New(contentService, formService, cfg.DB, previewTokens, cfg.Logger, trustedProxies, cfg.PublicURL)
+	public.SetAPIKeys(keyService)
+	public.SetFormCaptcha(cfg.FormCaptcha, cfg.PublicURL, cfg.CORSOrigins)
+	public.Register(mux)
 
 	// Any /api path not matched by a more specific pattern above returns
 	// the standard 404 envelope instead of falling through to the SPA.
@@ -170,17 +188,18 @@ func Build(cfg Config) *Server {
 			middleware.WriteError(w, http.StatusInternalServerError, "internal_error", "Admin assets unavailable.")
 		})
 	}
+	spaCSP := buildSPACSP()
+	mux.Handle("GET /f/{slug}", hostedForm(spaHandler, cfg, formService, spaCSP))
 	mux.Handle("/", spaHandler)
 
 	corsOrigins := publicCORSOrigins(cfg.CORSOrigins, publicapi.SettingsCORSOrigins(cfg.DB))
 
 	// Login/setup rate limiter and the trusted-proxy allowlist that governs
 	// how the client IP is resolved behind a reverse proxy.
-	loginLimiter := middleware.NewRateLimiter(loginRateLimit, loginRateWindow)
-	trustedProxies := middleware.ParseTrustedProxies(cfg.TrustedProxies)
+	loginLimiter := middleware.NewAuthAttemptLimiter()
 
 	securityCfg := middleware.SecurityConfig{
-		SPACSP:         buildSPACSP(),
+		SPACSP:         spaCSP,
 		Production:     cfg.Production,
 		PublicURLHTTPS: isHTTPSURL(cfg.PublicURL),
 	}
@@ -199,13 +218,6 @@ func Build(cfg Config) *Server {
 
 	return &Server{Handler: handler, Content: contentService, Worker: worker}
 }
-
-// Login rate-limit policy: at most loginRateLimit attempts per client IP within
-// any trailing loginRateWindow, on POST /auth/login and POST /setup.
-const (
-	loginRateLimit  = 5
-	loginRateWindow = time.Minute
-)
 
 // Body-size caps enforced by the global BodyLimit backstop. Most routes get
 // defaultBodyLimit; the post write endpoints and media upload get more, so the
@@ -228,10 +240,13 @@ func bodyLimitFor(maxUploadMB int) func(*http.Request) int64 {
 	mediaLimit := int64(maxUploadMB)*(1<<20) + mediaBodySlack
 	return func(r *http.Request) int64 {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/admin/v1/posts") {
+		if p == adminapi.ExportPreviewPath || p == adminapi.ExportImportPath {
+			return adminapi.ExportBodyLimit
+		}
+		if strings.HasPrefix(p, "/api/admin/v1/posts") || strings.HasPrefix(p, "/api/admin/v1/pages") || strings.HasPrefix(p, "/api/agent/v1/content") {
 			return postBodyLimit
 		}
-		if r.Method == http.MethodPost && p == "/api/admin/v1/media" {
+		if r.Method == http.MethodPost && (p == "/api/admin/v1/media" || p == "/api/agent/v1/media") {
 			return mediaLimit
 		}
 		return middleware.DefaultMaxBodyBytes

@@ -16,6 +16,7 @@
 	let website = $state('');
 	let location = $state('');
 	let password = $state('');
+	let currentPassword = $state('');
 	let loaded = $state(false);
 
 	let saving = $state(false);
@@ -49,6 +50,7 @@
 				website: string;
 				location: string;
 				password?: string;
+				current_password?: string;
 			} = {
 				name,
 				slug,
@@ -58,15 +60,17 @@
 			};
 			if (password.trim() !== '') {
 				payload.password = password;
+				payload.current_password = currentPassword;
 			}
 			const { user } = await updateProfile(payload);
 			auth.user = user;
 			name = user.name;
-			slug = user.slug;
-			bio = user.bio;
-			website = user.website;
-			location = user.location;
+			slug = user.slug ?? '';
+			bio = user.bio ?? '';
+			website = user.website ?? '';
+			location = user.location ?? '';
 			password = '';
+			currentPassword = '';
 			saveOk = true;
 		} catch (err) {
 			if (err instanceof ApiError && err.code === 'validation_failed') {
@@ -154,6 +158,13 @@
 			</div>
 
 			<div class="space-y-1.5">
+				{#if password}
+					<Label for="profile-current-password">Current password</Label>
+					<Input id="profile-current-password" type="password" autocomplete="current-password" bind:value={currentPassword} required />
+					{#if saveFieldErrors.current_password}
+						<p class="text-xs text-destructive">{saveFieldErrors.current_password}</p>
+					{/if}
+				{/if}
 				<Label for="profile-password">New password</Label>
 				<Input
 					id="profile-password"

@@ -59,13 +59,13 @@ const userSelectColumns = `id, email, password_hash, name, role, slug, bio, webs
 // the generated ID and timestamps.
 //
 // A duplicate email (case-insensitive, per the users.email COLLATE NOCASE
-// UNIQUE constraint) or duplicate slug returns the underlying SQLite
-// constraint error unwrapped; callers that need to distinguish "email
-// already taken" from other failures should check for that constraint by
-// message or rely on a pre-flight GetUserByEmail — this package does not
-// layer a sentinel error on top of the raw SQLite error here, to avoid
-// hiding which constraint fired.
-func CreateUser(ctx context.Context, db *sql.DB, in NewUser) (User, error) {
+// UNIQUE constraint) returns the underlying SQLite constraint error
+// unwrapped; callers that need to distinguish "email already taken" from
+// other failures should check for that constraint by message or rely on a
+// pre-flight GetUserByEmail — this package does not layer a sentinel error
+// on top of the raw SQLite error here, to avoid hiding which constraint
+// fired.
+func CreateUser(ctx context.Context, db DBTX, in NewUser) (User, error) {
 	id, err := newID()
 	if err != nil {
 		return User{}, err
@@ -115,11 +115,11 @@ func CreateUser(ctx context.Context, db *sql.DB, in NewUser) (User, error) {
 // GetUserByEmail looks up a user by email. The comparison is
 // case-insensitive because the users.email column is declared
 // COLLATE NOCASE. Returns ErrNotFound if no user has that email.
-func GetUserByEmail(ctx context.Context, db *sql.DB, email string) (User, error) {
+func GetUserByEmail(ctx context.Context, db DBTX, email string) (User, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT `+userSelectColumns+`
 		FROM users
-		WHERE email = ?`,
+		WHERE LOWER(email) = LOWER(?)`,
 		email,
 	)
 	return scanUser(row)
@@ -127,7 +127,7 @@ func GetUserByEmail(ctx context.Context, db *sql.DB, email string) (User, error)
 
 // GetUserByID looks up a user by ID. Returns ErrNotFound if no such user
 // exists.
-func GetUserByID(ctx context.Context, db *sql.DB, id string) (User, error) {
+func GetUserByID(ctx context.Context, db DBTX, id string) (User, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT `+userSelectColumns+`
 		FROM users
@@ -139,7 +139,7 @@ func GetUserByID(ctx context.Context, db *sql.DB, id string) (User, error) {
 
 // GetUserBySlug looks up a user by public author slug. Returns ErrNotFound
 // if no such user exists.
-func GetUserBySlug(ctx context.Context, db *sql.DB, slug string) (User, error) {
+func GetUserBySlug(ctx context.Context, db DBTX, slug string) (User, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT `+userSelectColumns+`
 		FROM users
@@ -151,7 +151,7 @@ func GetUserBySlug(ctx context.Context, db *sql.DB, slug string) (User, error) {
 
 // UserSlugExists reports whether any user (other than excludeID, when
 // non-empty) already owns the given slug.
-func UserSlugExists(ctx context.Context, db *sql.DB, slug, excludeID string) (bool, error) {
+func UserSlugExists(ctx context.Context, db DBTX, slug, excludeID string) (bool, error) {
 	var n int
 	var err error
 	if excludeID == "" {
@@ -171,7 +171,7 @@ func UserSlugExists(ctx context.Context, db *sql.DB, slug, excludeID string) (bo
 
 // UpdateUserLastLogin sets last_login_at for the given user to when.
 // Returns ErrNotFound if no such user exists.
-func UpdateUserLastLogin(ctx context.Context, db *sql.DB, id string, when time.Time) error {
+func UpdateUserLastLogin(ctx context.Context, db DBTX, id string, when time.Time) error {
 	res, err := db.ExecContext(ctx,
 		`UPDATE users SET last_login_at = ? WHERE id = ?`,
 		formatTime(when), id,

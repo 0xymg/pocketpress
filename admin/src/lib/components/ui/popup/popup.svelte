@@ -50,7 +50,7 @@
 	{@render trigger(toggle, open)}
 	{#if open}
 		<div
-			class={'pp-popup absolute top-[calc(100%+10px)] z-40 min-w-[200px] rounded-[4px] border border-stone-100 bg-white p-2.5 ' +
+			class={'pp-popup absolute top-[calc(100%+10px)] z-40 min-w-[200px] rounded-[4px] border border-stone-100 bg-card p-2.5 ' +
 				(align === 'right' ? 'right-0' : 'left-0')}
 			role="menu"
 			tabindex="-1"

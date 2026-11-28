@@ -1,16 +1,19 @@
-// s3_test.go covers only S3 driver *construction* and config validation —
-// parsing the endpoint, building credentials, rejecting an incomplete
-// config. There is no live S3 (or S3-compatible) server in this test
-// environment, so nothing here performs a network call (Save/Open/Delete
-// against a real bucket are exercised only by internal/media's own client
-// library, minio-go, which is out of scope here).
 package media_test
 
 import (
+	"bytes"
+	"context"
+	"image"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pocketpress/pocketpress/internal/media"
+	"github.com/pocketpress/pocketpress/internal/store"
 )
 
 func completeS3Config() media.Config {
@@ -100,5 +103,71 @@ func TestNewDriverLocalDefault(t *testing.T) {
 	}
 	if _, ok := d.(*media.LocalDriver); !ok {
 		t.Fatalf("NewDriver() with empty StorageDriver returned %T, want *media.LocalDriver", d)
+	}
+}
+
+func TestTransformOpensS3ObjectAndCachesVariant(t *testing.T) {
+	_, st := newTestService(t)
+	user := testUser(t, st)
+	data := pngFixture(t)
+	ctx := context.Background()
+	const key = "2026/11/image.png"
+	var reads atomic.Int32
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/pocketpress-media/"+key {
+			t.Errorf("unexpected S3 request path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+		w.Header().Set("ETag", `"fixture"`)
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			reads.Add(1)
+			_, _ = w.Write(data)
+		default:
+			t.Errorf("unexpected S3 request method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(s3.Close)
+	cfg := completeS3Config()
+	cfg.S3Endpoint = s3.URL
+	cfg.S3ForcePathStyle = true
+	driver, err := media.NewS3Driver(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateMedia(ctx, st.DB(), store.NewMedia{
+		ID: "legacy-image", FileKey: key, OriginalName: "image.png", Mime: "image/png",
+		Size: int64(len(data)), Storage: "s3", UploadedBy: user.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := media.NewService(st.DB(), driver, 10, nil)
+	options, err := media.ParseImageOptions("height=2&format=jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.Transform(ctx, m.ID, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, format, err := image.Decode(bytes.NewReader(first.Data))
+	if err != nil || format != "jpeg" || img.Bounds().Size() != image.Pt(3, 2) {
+		t.Fatalf("transform format = %q, image = %v, error = %v", format, img, err)
+	}
+	options, err = media.ParseImageOptions("format=JPEG&height=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.Transform(ctx, m.ID, options)
+	if err != nil || second.ETag != first.ETag || !bytes.Equal(second.Data, first.Data) || reads.Load() != 1 {
+		t.Fatalf("repeated transform etag = %q, object reads = %d, error = %v", second.ETag, reads.Load(), err)
 	}
 }

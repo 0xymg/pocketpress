@@ -1,5 +1,5 @@
 import { getMe, getSetupStatus, login as apiLogin, logout as apiLogout, submitSetup } from './api';
-import type { LoginPayload, SetupPayload, User } from './api';
+import type { AdminBranding, LoginPayload, SetupPayload, SetupDriverOptions, User } from './api';
 
 /**
  * Shared auth/session state for the admin SPA, expressed as Svelte 5 runes
@@ -19,6 +19,13 @@ class AuthStore {
 	user = $state<User | null>(null);
 	/** Set only when the initial bootstrap request itself fails (e.g. API unreachable). */
 	bootError = $state<string | null>(null);
+	branding = $state<AdminBranding>({ title: '', logo: null });
+	setupDatabase = $state<SetupDriverOptions>({ default_driver: 'sqlite', drivers: ['sqlite'] });
+	setupStorage = $state<SetupDriverOptions>({ default_driver: 'local', drivers: ['local'] });
+
+	get adminTitle(): string {
+		return this.branding.title || 'PocketPress';
+	}
 
 	/**
 	 * Resolves current auth state from the API: setup status, then (if
@@ -29,10 +36,16 @@ class AuthStore {
 	async init(): Promise<void> {
 		this.loading = true;
 		this.bootError = null;
+		this.branding = { title: '', logo: null };
+		this.setupDatabase = { default_driver: 'sqlite', drivers: ['sqlite'] };
+		this.setupStorage = { default_driver: 'local', drivers: ['local'] };
 
 		try {
 			const status = await getSetupStatus();
 			this.initialized = status.initialized;
+			if (status.branding) this.branding = status.branding;
+			if (status.storage) this.setupStorage = status.storage;
+			if (status.database) this.setupDatabase = status.database;
 		} catch (err) {
 			// Backend unreachable at boot. Fall back to "not initialized" so the
 			// UI has somewhere sane to land rather than hanging on the splash

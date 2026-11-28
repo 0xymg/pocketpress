@@ -1,4 +1,4 @@
-import type { PostStatus } from './api';
+import type { CustomFieldValue, PostMediaRef, PostStatus } from './api';
 
 /**
  * Local crash-protection autosave for the post editor (plan section 9:
@@ -12,10 +12,14 @@ import type { PostStatus } from './api';
 
 /** The full editor form, exactly the fields we round-trip through localStorage. */
 export interface DraftForm {
+	locale?: string;
+	translateOf?: string;
+	metadataText?: string;
 	title: string;
 	slug: string;
 	excerpt: string;
 	contentJson: string;
+	customFields?: Record<string, CustomFieldValue>;
 	contentHtml: string;
 	status: PostStatus;
 	authorId: string;
@@ -24,8 +28,10 @@ export interface DraftForm {
 	featured: boolean;
 	seoTitle: string;
 	seoDescription: string;
+	noIndex?: boolean;
 	canonicalUrl: string;
-	metadataText: string;
+	coverImage?: PostMediaRef | null;
+	ogImage?: PostMediaRef | null;
 }
 
 /** A stored draft: the form plus the moment it was captured. */
@@ -49,17 +55,24 @@ function sameIds(a: string[], b: string[]): boolean {
 /** Deep-equal over the form fields (order-insensitive for category/tag ids). */
 export function draftFormsEqual(a: DraftForm, b: DraftForm): boolean {
 	return (
+		(a.locale ?? 'en') === (b.locale ?? 'en') &&
+		(a.translateOf ?? '') === (b.translateOf ?? '') &&
+		(a.metadataText ?? '{}') === (b.metadataText ?? '{}') &&
 		a.title === b.title &&
 		a.slug === b.slug &&
 		a.excerpt === b.excerpt &&
 		a.contentJson === b.contentJson &&
+		Object.keys(a.customFields ?? {}).length === Object.keys(b.customFields ?? {}).length &&
+		Object.entries(a.customFields ?? {}).every(([key, value]) => b.customFields?.[key] === value) &&
 		a.status === b.status &&
 		a.authorId === b.authorId &&
 		a.featured === b.featured &&
 		a.seoTitle === b.seoTitle &&
 		a.seoDescription === b.seoDescription &&
+		(a.noIndex === undefined || b.noIndex === undefined || a.noIndex === b.noIndex) &&
 		a.canonicalUrl === b.canonicalUrl &&
-		a.metadataText === b.metadataText &&
+		(a.coverImage === undefined || b.coverImage === undefined || a.coverImage?.id === b.coverImage?.id) &&
+		(a.ogImage === undefined || b.ogImage === undefined || a.ogImage?.id === b.ogImage?.id) &&
 		sameIds(a.categoryIds, b.categoryIds) &&
 		sameIds(a.tagIds, b.tagIds)
 	);

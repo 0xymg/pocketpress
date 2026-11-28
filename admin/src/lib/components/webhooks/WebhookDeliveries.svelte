@@ -151,7 +151,7 @@
 								<td colspan="7" class="py-2 pr-4">
 									<p class="mb-1 text-xs text-stone-400">Response body (truncated by the server):</p>
 									<pre
-										class="max-h-48 overflow-auto rounded-md bg-stone-900 p-3 text-xs whitespace-pre-wrap text-stone-100">{delivery.response_body}</pre>
+										class="max-h-48 overflow-auto rounded-md bg-stone-100 p-3 text-xs whitespace-pre-wrap text-stone-800">{delivery.response_body}</pre>
 								</td>
 							</tr>
 						{/if}

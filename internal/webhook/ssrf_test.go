@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/url"
 	"testing"
 )
 
@@ -44,20 +46,22 @@ func TestIsPrivateIP(t *testing.T) {
 // https required, and private/localhost hosts rejected.
 func TestValidateWebhookURLProduction(t *testing.T) {
 	reject := []string{
-		"http://example.com/hook",    // not https
-		"https://127.0.0.1/hook",     // loopback literal
-		"https://10.0.0.1/hook",      // private literal
-		"https://172.16.0.1/hook",    // private literal
-		"https://192.168.1.5/hook",   // private literal
-		"https://169.254.1.1/hook",   // link-local literal
-		"https://[::1]/hook",         // loopback v6 literal
-		"https://[fc00::1]/hook",     // ULA v6 literal
-		"https://localhost/hook",     // localhost name
-		"https://api.localhost/hook", // *.localhost
-		"https://box.local/hook",     // *.local
-		"https://svc.internal/hook",  // *.internal
-		"not-a-url",                  // unparseable
-		"ftp://example.com",          // wrong scheme
+		"http://example.com/hook",                // not https
+		"https://127.0.0.1/hook",                 // loopback literal
+		"https://10.0.0.1/hook",                  // private literal
+		"https://172.16.0.1/hook",                // private literal
+		"https://192.168.1.5/hook",               // private literal
+		"https://169.254.1.1/hook",               // link-local literal
+		"https://[::1]/hook",                     // loopback v6 literal
+		"https://[fc00::1]/hook",                 // ULA v6 literal
+		"https://localhost/hook",                 // localhost name
+		"https://api.localhost/hook",             // *.localhost
+		"https://box.local/hook",                 // *.local
+		"https://svc.internal/hook",              // *.internal
+		"https://user:password@example.com/hook", // credentials must not be stored in URLs
+		"https://:443/hook",                      // empty hostname
+		"not-a-url",                              // unparseable
+		"ftp://example.com",                      // wrong scheme
 	}
 	for _, u := range reject {
 		if err := ValidateWebhookURL(u, true); err == nil {
@@ -74,6 +78,19 @@ func TestValidateWebhookURLProduction(t *testing.T) {
 		if err := ValidateWebhookURL(u, true); err != nil {
 			t.Errorf("ValidateWebhookURL(%q, production) = %v, want nil", u, err)
 		}
+	}
+}
+
+// A proxy resolves CONNECT destinations itself, bypassing our dial-time IP
+// check. Production delivery must connect directly to the validated target.
+func TestProductionTransportIgnoresEnvironmentProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy.example.com:8080")
+	transport := newDeliveryTransport(true, nil)
+	defer transport.CloseIdleConnections()
+	if transport.Proxy != nil {
+		u, _ := url.Parse("https://receiver.example.com/hook")
+		proxy, err := transport.Proxy(&http.Request{URL: u})
+		t.Fatalf("production transport uses environment proxy: proxy=%v err=%v", proxy, err)
 	}
 }
 

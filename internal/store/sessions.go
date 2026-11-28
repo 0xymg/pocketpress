@@ -28,7 +28,7 @@ type NewSession struct {
 }
 
 // CreateSession inserts a new session and returns it as stored.
-func CreateSession(ctx context.Context, db *sql.DB, in NewSession) (Session, error) {
+func CreateSession(ctx context.Context, db DBTX, in NewSession) (Session, error) {
 	id, err := newID()
 	if err != nil {
 		return Session{}, err
@@ -59,7 +59,7 @@ func CreateSession(ctx context.Context, db *sql.DB, in NewSession) (Session, err
 // owning user is active. Both checks happen in SQL so callers get one
 // unambiguous ErrNotFound for "not usable" rather than having to
 // separately re-check expiry/active themselves after a plain lookup.
-func GetValidSessionByTokenHash(ctx context.Context, db *sql.DB, tokenHash string, now time.Time) (Session, error) {
+func GetValidSessionByTokenHash(ctx context.Context, db DBTX, tokenHash string, now time.Time) (Session, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT s.id, s.user_id, s.token_hash, s.created_at, s.expires_at
 		FROM sessions s
@@ -105,7 +105,7 @@ func DeleteSessionByTokenHash(ctx context.Context, db *sql.DB, tokenHash string)
 // DeleteExpiredSessions deletes every session whose expires_at is at or
 // before now, and returns the number of sessions removed. Intended to be
 // called periodically to purge stale sessions.
-func DeleteExpiredSessions(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
+func DeleteExpiredSessions(ctx context.Context, db DBTX, now time.Time) (int64, error) {
 	res, err := db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, formatTime(now))
 	if err != nil {
 		return 0, fmt.Errorf("delete expired sessions: %w", err)

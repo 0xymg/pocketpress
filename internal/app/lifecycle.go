@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pocketpress/pocketpress/internal/backup"
+	"github.com/pocketpress/pocketpress/internal/auth"
 	"github.com/pocketpress/pocketpress/internal/content"
 	"github.com/pocketpress/pocketpress/internal/store"
 )
@@ -126,84 +126,41 @@ func parseLogLevel(level string) slog.Level {
 // store. The store is closed on every return path, including a failed
 // listen. It also logs a structured startup message with the bound
 // address, and logs again once shutdown completes.
-func Serve(ctx context.Context, cfg Config, logger *slog.Logger, build func(db *sql.DB) Components) error {
+func Serve(ctx context.Context, cfg Config, logger *slog.Logger, build func(db *sql.DB, setup auth.DatabaseSetup) Components) error {
 	if err := os.MkdirAll(cfg.DataDir, dataDirPerm); err != nil {
 		return fmt.Errorf("create data dir %q: %w", cfg.DataDir, err)
 	}
 
-	st, err := store.Open(cfg.DataDir)
+	st, err := cfg.OpenStore(ctx)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	defer func() {
-		if err := st.Close(); err != nil {
-			logger.Error("failed to close store", slog.String("error", err.Error()))
+	if store.Dialect(st.DB()) == store.SQLite {
+		if err := store.QuickCheck(ctx, st.DB(), integrityCheckLimit); err != nil {
+			_ = st.Close()
+			return fmt.Errorf("database integrity check: %w", err)
 		}
-	}()
-
-	// Fail fast on a structurally corrupt database before touching it: a
-	// PRAGMA quick_check that reports anything other than "ok" aborts startup
-	// rather than letting migrations or request handlers operate on a damaged
-	// file. A healthy (including brand-new, empty) database passes silently.
-	if err := store.QuickCheck(ctx, st.DB(), integrityCheckLimit); err != nil {
-		return fmt.Errorf("database integrity check: %w", err)
+		logger.Info("database integrity check passed")
 	}
-	logger.Info("database integrity check passed")
-
 	applied, err := store.Up(ctx, st.DB())
 	if err != nil {
+		_ = st.Close()
 		return fmt.Errorf("apply database migrations: %w", err)
 	}
 	logger.Info("database migrations applied", slog.Int("count", len(applied)))
 
-	comps := build(st.DB())
+	runtime := &databaseRuntime{ctx: ctx, cfg: cfg, logger: logger, started: true}
+	runtime.build = func(db *sql.DB) Components { return build(db, runtime) }
+	runtime.install(st)
+	defer runtime.close()
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", cfg.HTTPAddr, err)
 	}
 
-	// Start the scheduled-publish worker over the SHARED content service so a
-	// scheduler promotion fires the same webhook events an HTTP publish does.
-	// It promotes any overdue posts once immediately — the mechanism that lets
-	// scheduled publishing survive a restart — then on a fixed interval.
-	if comps.Content != nil {
-		stopScheduler := runBackground(ctx, func(runCtx context.Context) {
-			content.NewScheduler(comps.Content, schedulerInterval, logger).Run(runCtx)
-		})
-		defer stopScheduler()
-	}
-
-	// Start the webhook delivery worker, which drains the DB-backed delivery
-	// queue until shutdown.
-	if comps.Worker != nil {
-		stopWorker := runBackground(ctx, comps.Worker.Run)
-		defer stopWorker()
-	}
-
-	// Start the automatic backup scheduler when enabled: it creates a backup
-	// archive under <PP_DATA_DIR>/backups when the newest one is older than
-	// the configured interval (including once at startup if none exist), then
-	// prunes down to BackupKeep. Disabled by PP_BACKUP_AUTO=false.
-	if cfg.BackupAuto {
-		stopBackup := runBackground(ctx, func(runCtx context.Context) {
-			backup.NewScheduler(backup.SchedulerOptions{
-				DataDir:       cfg.DataDir,
-				Version:       Version,
-				StorageDriver: cfg.StorageDriver,
-				Interval:      cfg.BackupInterval,
-				Keep:          cfg.BackupKeep,
-			}, logger).Run(runCtx)
-		})
-		defer stopBackup()
-		logger.Info("automatic backups enabled",
-			slog.Duration("interval", cfg.BackupInterval),
-			slog.Int("keep", cfg.BackupKeep),
-		)
-	}
-
 	srv := &http.Server{
-		Handler:           comps.Handler,
+		Handler:           runtime,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,

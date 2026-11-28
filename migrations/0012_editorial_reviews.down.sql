@@ -1,0 +1,4 @@
+DROP TRIGGER editorial_reviews_working_edit;
+DROP TRIGGER editorial_reviews_post_status;
+DROP TRIGGER editorial_reviews_post_edit;
+DROP TABLE editorial_reviews;

@@ -1,163 +1,80 @@
 package http
 
 import (
-	"bytes"
-	"io"
-	"mime/multipart"
 	"net/http"
-	"strings"
+	"net/http/cookiejar"
 	"testing"
 )
 
-func TestImportMarkdownJSON(t *testing.T) {
+func markdownImportBody() map[string]any {
+	return map[string]any{
+		"filename": "release.md", "markdown": "---\ntitle: Imported article\ncategories: [News]\ntags: [Release]\n---\n# Hello\n\nBody",
+		"content_json": `{"root":{"type":"root","children":[]}}`, "content_html": "<h1>Hello</h1><p>Body</p>",
+	}
+}
+
+func TestMarkdownImportAPIRequiresAuthAndAllowsEditors(t *testing.T) {
 	env := newTestEnv(t, false)
 	env.setup(t)
-
-	resp := env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown", map[string]any{
-		"documents": []map[string]any{{
-			"filename": "hello.md",
-			"markdown": "---\ntitle: Hello Import\ntags: [Go]\n---\n\n## Hi\n\nBody **here**.\n",
-		}},
+	for _, path := range []string{"/api/admin/v1/posts/import/markdown/preview", "/api/admin/v1/posts/import/markdown"} {
+		resp := env.doWith(t, &http.Client{}, http.MethodPost, path, markdownImportBody())
+		_, body := readJSON(t, resp)
+		if resp.StatusCode != http.StatusUnauthorized || errorCode(t, body) != "unauthorized" {
+			t.Fatalf("anonymous %s: %d %v", path, resp.StatusCode, body)
+		}
+	}
+	resp := env.do(t, http.MethodPost, "/api/admin/v1/users", map[string]any{
+		"name": "Editor", "email": "import-editor@example.com", "password": "editor-strong-pass", "role": "editor",
 	})
-	raw, m := readJSON(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d; body = %s", resp.StatusCode, raw)
+	_, userBody := readJSON(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatal(userBody)
 	}
-	imported, _ := m["imported"].([]any)
-	failed, _ := m["failed"].([]any)
-	if len(imported) != 1 || len(failed) != 0 {
-		t.Fatalf("imported/failed = %v / %v; body = %s", imported, failed, raw)
+	userID := userBody["user"].(map[string]any)["id"]
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	resp = env.doWith(t, client, http.MethodPost, "/api/admin/v1/auth/login", map[string]any{"email": "import-editor@example.com", "password": "editor-strong-pass"})
+	readJSON(t, resp)
+	resp = env.doWith(t, client, http.MethodPost, "/api/admin/v1/posts/import/markdown/preview", markdownImportBody())
+	_, previewBody := readJSON(t, resp)
+	if resp.StatusCode != http.StatusOK || len(previewBody["preview"].(map[string]any)["errors"].(map[string]any)) != 0 {
+		t.Fatalf("editor preview: %d %v", resp.StatusCode, previewBody)
 	}
-	row, _ := imported[0].(map[string]any)
-	post, _ := row["post"].(map[string]any)
-	if post["title"] != "Hello Import" {
-		t.Fatalf("title = %v", post["title"])
+	resp = env.doWith(t, client, http.MethodPost, "/api/admin/v1/posts/import/markdown", markdownImportBody())
+	_, body := readJSON(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("editor import: %d %v", resp.StatusCode, body)
 	}
-	if post["status"] != "draft" {
-		t.Fatalf("status = %v", post["status"])
+	p := body["post"].(map[string]any)
+	if p["status"] != "draft" || p["author"].(map[string]any)["id"] != userID {
+		t.Fatalf("import permissions/state=%v", p)
 	}
-	html, _ := post["content_html"].(string)
-	if !strings.Contains(html, "<h2>") || !strings.Contains(html, "<strong>") {
-		t.Fatalf("content_html = %s", html)
-	}
-	jsonBody, _ := post["content_json"].(string)
-	if jsonBody == "" || jsonBody == "{}" {
-		t.Fatalf("content_json missing: %q", jsonBody)
+	resp = env.do(t, http.MethodGet, "/api/v1/posts/imported-article", nil)
+	readJSON(t, resp)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatal("import was published")
 	}
 }
 
-func TestImportMarkdownMultipart(t *testing.T) {
+func TestMarkdownImportAPISlugConflictAndInvalidInput(t *testing.T) {
 	env := newTestEnv(t, false)
 	env.setup(t)
-
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	part, err := w.CreateFormFile("files", "from-file.md")
-	if err != nil {
-		t.Fatalf("CreateFormFile: %v", err)
+	env.createPost(t, map[string]any{"title": "Imported article"})
+	resp := env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown/preview", markdownImportBody())
+	_, body := readJSON(t, resp)
+	if resp.StatusCode != http.StatusOK || body["preview"].(map[string]any)["errors"].(map[string]any)["slug"] == nil {
+		t.Fatalf("conflict preview=%v", body)
 	}
-	_, _ = io.WriteString(part, "# From File\n\nParagraph.\n")
-	_ = w.Close()
-
-	req, err := http.NewRequest(http.MethodPost, env.srv.URL+"/api/admin/v1/posts/import/markdown", &buf)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
+	resp = env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown", markdownImportBody())
+	_, body = readJSON(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "validation_failed" {
+		t.Fatalf("conflict import=%v", body)
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := env.client.Do(req)
-	if err != nil {
-		t.Fatalf("Do: %v", err)
-	}
-	raw, m := readJSON(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d; body = %s", resp.StatusCode, raw)
-	}
-	imported, _ := m["imported"].([]any)
-	if len(imported) != 1 {
-		t.Fatalf("imported = %v", imported)
-	}
-	row, _ := imported[0].(map[string]any)
-	post, _ := row["post"].(map[string]any)
-	if post["title"] != "From File" {
-		t.Fatalf("title = %v, want From File", post["title"])
-	}
-}
-
-func TestImportMarkdownUnauthorized(t *testing.T) {
-	env := newTestEnv(t, false)
-	// No setup/login — jar is empty.
-	resp := env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown", map[string]any{
-		"documents": []map[string]any{{"filename": "x.md", "markdown": "Hi"}},
-	})
-	if resp.StatusCode != http.StatusUnauthorized {
-		raw, _ := readJSON(t, resp)
-		t.Fatalf("status = %d, want 401; body = %s", resp.StatusCode, raw)
-	}
-	_ = resp.Body.Close()
-}
-
-func TestImportMarkdownPartialAndPublish(t *testing.T) {
-	env := newTestEnv(t, false)
-	env.setup(t)
-
-	resp := env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown", map[string]any{
-		"documents": []map[string]any{
-			{
-				"filename": "live.md",
-				"markdown": "---\ntitle: Live One\nstatus: published\n---\n\nLive body.\n",
-			},
-			{
-				"filename": "bad.md",
-				"markdown": "---\nstatus: archived\n---\n\nNope.\n",
-			},
-		},
-	})
-	raw, m := readJSON(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d; body = %s", resp.StatusCode, raw)
-	}
-	imported, _ := m["imported"].([]any)
-	failed, _ := m["failed"].([]any)
-	if len(imported) != 1 || len(failed) != 1 {
-		t.Fatalf("imported/failed lens = %d/%d; body = %s", len(imported), len(failed), raw)
-	}
-	post, _ := imported[0].(map[string]any)["post"].(map[string]any)
-	if post["status"] != "published" {
-		t.Fatalf("imported status = %v, want published", post["status"])
-	}
-	fail, _ := failed[0].(map[string]any)
-	if fail["code"] != "validation_failed" {
-		t.Fatalf("failed entry = %v", fail)
-	}
-}
-
-func TestImportMarkdownRejectsNonMarkdownMultipart(t *testing.T) {
-	env := newTestEnv(t, false)
-	env.setup(t)
-
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	part, err := w.CreateFormFile("files", "notes.txt")
-	if err != nil {
-		t.Fatalf("CreateFormFile: %v", err)
-	}
-	_, _ = io.WriteString(part, "not markdown ext")
-	_ = w.Close()
-
-	req, err := http.NewRequest(http.MethodPost, env.srv.URL+"/api/admin/v1/posts/import/markdown", &buf)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := env.client.Do(req)
-	if err != nil {
-		t.Fatalf("Do: %v", err)
-	}
-	raw, m := readJSON(t, resp)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body = %s", resp.StatusCode, raw)
-	}
-	if m["error"].(map[string]any)["code"] != "validation_failed" {
-		t.Fatalf("body = %s", raw)
+	bad := markdownImportBody()
+	bad["markdown"] = "---\ntitle: [bad]\n---\nBody"
+	resp = env.do(t, http.MethodPost, "/api/admin/v1/posts/import/markdown/preview", bad)
+	_, body = readJSON(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "validation_failed" {
+		t.Fatalf("invalid frontmatter=%v", body)
 	}
 }

@@ -23,7 +23,7 @@ const sitemapContentType = "application/xml; charset=utf-8"
 
 // sitemap handles GET /api/v1/sitemap.xml — a Sitemap 0.9 document of
 // publicly-visible posts (and the site homepage when site_url is set).
-func (h *Handler) sitemap(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) legacySitemap(w http.ResponseWriter, r *http.Request) {
 	settings, err := store.GetSettings(r.Context(), h.db)
 	if err != nil {
 		h.serverError(w, err)
@@ -104,6 +104,9 @@ func buildSitemap(settings store.Settings, posts []content.Post) sitemapURLSet {
 	}
 
 	for _, p := range posts {
+		if p.Row.NoIndex || p.Row.Kind == store.PostKindPage {
+			continue
+		}
 		if len(urls) >= sitemapMaxURLs {
 			break
 		}

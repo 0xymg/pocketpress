@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ const multipartMemory = 10 << 20 // 10 MiB
 
 // mediaDTO is the frozen MEDIA shape.
 type mediaDTO struct {
+	FolderID  string    `json:"folder_id,omitempty"`
 	ID        string    `json:"id"`
 	URL       string    `json:"url"`
 	Filename  string    `json:"filename"`
@@ -46,6 +48,7 @@ type mediaDTO struct {
 
 func toMediaDTO(m store.Media) mediaDTO {
 	return mediaDTO{
+		FolderID:  m.FolderID,
 		ID:        m.ID,
 		URL:       mediaFileURL(m.ID, m.OriginalName),
 		Filename:  m.OriginalName,
@@ -95,7 +98,7 @@ func (h *Handler) handleMediaError(w http.ResponseWriter, err error, notFoundMes
 }
 
 // listMedia (GET /media) returns a filtered, paginated page of media,
-// newest first.
+// newest first by default.
 func (h *Handler) listMedia(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -105,10 +108,27 @@ func (h *Handler) listMedia(w http.ResponseWriter, r *http.Request) {
 		perPage = maxMediaPerPage
 	}
 
+	var folderID *string
+	if q.Has("folder_id") {
+		folderID = new(q.Get("folder_id"))
+	}
+	field, order := q.Get("sort"), q.Get("order")
+	if order != "" && order != "asc" && order != "desc" {
+		h.validationError(w, map[string]string{"order": "Choose asc or desc."})
+		return
+	}
+	ascending := order == "asc" || (order == "" && field != "" && field != "date")
+	sort, ok := store.NewMediaSort(field, ascending)
+	if !ok {
+		h.validationError(w, map[string]string{"sort": "Choose name, type, size, or date."})
+		return
+	}
 	result, err := h.media.List(r.Context(), media.ListQuery{
-		Page:    page,
-		PerPage: perPage,
-		Search:  q.Get("search"),
+		Page:     page,
+		PerPage:  perPage,
+		Search:   q.Get("search"),
+		FolderID: folderID,
+		Sort:     sort,
 	})
 	if err != nil {
 		h.serverError(w, err)
@@ -162,11 +182,12 @@ func (h *Handler) uploadMedia(w http.ResponseWriter, r *http.Request) {
 	user, _ := middleware.UserFromContext(r.Context())
 	m, err := h.media.Upload(r.Context(), media.UploadInput{
 		Filename:   header.Filename,
+		FolderID:   r.PostFormValue("folder_id"),
 		Reader:     file,
 		UploaderID: user.ID,
 	})
 	if err != nil {
-		h.handleMediaError(w, err, "Media not found.")
+		h.handleMediaError(w, err, "Upload folder not found.")
 		return
 	}
 	h.writeMedia(w, http.StatusCreated, m)
@@ -200,22 +221,22 @@ func (h *Handler) deleteMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveFile (GET /api/files/{id}/{name...}, public — no auth) streams a
-// stored media file, optionally resized/re-encoded via w/h/fit/fm/q query
-// params (see media.ParseTransformQuery). name is not used for lookup, only
-// id is; see the mediaFileURL doc comment.
+// stored media file. name is not used for lookup, only id is; see the
+// mediaFileURL doc comment.
 func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request) {
-	xform, err := media.ParseTransformQuery(r.URL.Query())
-	if err != nil {
-		var ve *media.ValidationError
-		if errors.As(err, &ve) {
-			h.validationError(w, ve.Fields)
+	if r.URL.RawQuery != "" {
+		options, err := media.ParseImageOptions(r.URL.RawQuery)
+		if err != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			h.handleMediaError(w, err, "File not found.")
 			return
 		}
-		h.serverError(w, err)
-		return
+		if options.Requested() {
+			h.serveImageVariant(w, r, options)
+			return
+		}
 	}
-
-	_, out, err := h.media.OpenTransformed(r.Context(), r.PathValue("id"), xform)
+	m, rc, err := h.media.Open(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, media.ErrNotFound) {
 			middleware.WriteError(w, http.StatusNotFound, "not_found", "File not found.")
@@ -224,14 +245,14 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, err)
 		return
 	}
-	defer out.Body.Close()
+	defer rc.Close()
 
 	header := w.Header()
-	header.Set("Content-Type", out.Mime)
+	header.Set("Content-Type", m.Mime)
 	header.Set("Cache-Control", "public, max-age=31536000, immutable")
 	header.Set("X-Content-Type-Options", "nosniff")
-	if out.Size > 0 {
-		header.Set("Content-Length", strconv.FormatInt(out.Size, 10))
+	if m.Size > 0 {
+		header.Set("Content-Length", strconv.FormatInt(m.Size, 10))
 	}
 
 	// The net/http server itself suppresses the response body (while still
@@ -239,5 +260,33 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request) {
 	// method was HEAD, so no separate branch is needed here — and "GET
 	// /api/files/..." already matches HEAD requests to the same path (Go
 	// 1.22+ ServeMux).
-	_, _ = io.Copy(w, out.Body)
+	_, _ = io.Copy(w, rc)
+}
+
+func (h *Handler) serveImageVariant(w http.ResponseWriter, r *http.Request, options media.ImageOptions) {
+	variant, err := h.media.Transform(r.Context(), r.PathValue("id"), options)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		switch {
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, media.ErrNotFound):
+			middleware.WriteError(w, http.StatusNotFound, "not_found", "File not found.")
+		case errors.Is(err, media.ErrUnsupportedImage):
+			middleware.WriteError(w, http.StatusUnsupportedMediaType, "unsupported_image", "This image cannot be transformed. Use the original file URL.")
+		case errors.Is(err, media.ErrImageTooLarge):
+			middleware.WriteError(w, http.StatusUnprocessableEntity, "image_too_large", "The original image exceeds the transformation limits.")
+		case errors.Is(err, media.ErrInvalidImage):
+			middleware.WriteError(w, http.StatusUnprocessableEntity, "invalid_image", "The original image could not be decoded.")
+		case errors.Is(err, media.ErrTransformBusy):
+			w.Header().Set("Retry-After", "1")
+			middleware.WriteError(w, http.StatusServiceUnavailable, "image_transform_busy", "Image processing is busy. Try again shortly.")
+		default:
+			h.serverError(w, err)
+		}
+		return
+	}
+	header := w.Header()
+	header.Set("Content-Type", variant.MIME)
+	header.Set("ETag", variant.ETag)
+	header.Set("Cache-Control", "public, max-age=86400")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(variant.Data))
 }

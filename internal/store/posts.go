@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+const (
+	PostKindPost = "post"
+	PostKindPage = "page"
+)
+
 // Post statuses. The full set is constrained by the posts.status CHECK in
 // the 0001_init migration; Phase 3 only ever writes draft and archived (the
 // publishing states arrive in a later phase).
@@ -56,33 +61,37 @@ func metadataOrDefault(s string) string {
 // Post is a row of the posts table (scalar columns only; the related
 // categories, tags and author are loaded separately).
 type Post struct {
-	ID                   string
-	Title                string
-	Slug                 string
-	Excerpt              string
-	ContentJSON          string
-	ContentHTML          string
-	ContentText          string
-	CoverImage           string
-	Status               string
-	Author               string // user id
-	Featured             bool
-	SEOTitle             string
-	SEODescription       string
-	CanonicalURL         string
-	OGImage              string
-	Locale               string // BCP 47 language tag (e.g. "en", "tr")
-	TranslationGroup     string // "" when the post stands alone
-	Metadata             string // JSON object; always "{}" or compact object JSON
-	ScheduledFor         *time.Time
-	PublishedAt          *time.Time
-	ReviewStatus         string // none | pending | approved | changes_requested
-	ReviewNote           string // latest reviewer feedback; "" when unset
-	ReviewedBy           string // user id; "" when unset
-	ReviewedAt           *time.Time
-	SubmittedForReviewAt *time.Time
-	CreatedAt            time.Time
-	UpdatedAt            time.Time
+	Kind           string
+	ID             string
+	Title          string
+	Slug           string
+	Excerpt        string
+	ContentJSON    string
+	ContentHTML    string
+	ContentText    string
+	CustomFields   string
+	CoverImage     string
+	Status         string
+	Author         string // user id
+	Featured       bool
+	SEOTitle       string
+	SEODescription string
+	CanonicalURL   string
+	OGImage        string
+	ScheduledFor   *time.Time
+	PublishedAt    *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	// Omit false in stored working snapshots to preserve existing draft fingerprints.
+	NoIndex              bool       `json:",omitempty"`
+	Locale               string     `json:",omitempty"` // BCP 47 language tag (e.g. "en", "tr")
+	TranslationGroup     string     `json:",omitempty"` // "" when the post stands alone
+	Metadata             string     `json:",omitempty"` // JSON object; always "{}" or compact object JSON
+	ReviewStatus         string     `json:",omitempty"` // none | pending | approved | changes_requested
+	ReviewNote           string     `json:",omitempty"` // latest reviewer feedback; "" when unset
+	ReviewedBy           string     `json:",omitempty"` // user id; "" when unset
+	ReviewedAt           *time.Time `json:",omitempty"`
+	SubmittedForReviewAt *time.Time `json:",omitempty"`
 }
 
 // NewPost holds the writable fields for CreatePost. ID and timestamps are set
@@ -92,12 +101,14 @@ type Post struct {
 // populates them. Locale defaults to "en" when blank. TranslationGroup ""
 // means the post is not linked to any translations.
 type NewPost struct {
+	Kind             string // Empty defaults to post.
 	Title            string
 	Slug             string
 	Excerpt          string
 	ContentJSON      string
 	ContentHTML      string
 	ContentText      string
+	CustomFields     string
 	CoverImage       string
 	Status           string
 	Author           string
@@ -106,6 +117,7 @@ type NewPost struct {
 	SEODescription   string
 	CanonicalURL     string
 	OGImage          string
+	NoIndex          bool
 	Locale           string
 	TranslationGroup string
 	Metadata         string // JSON object; blank → "{}"
@@ -122,6 +134,7 @@ type PostUpdate struct {
 	ContentJSON      string
 	ContentHTML      string
 	ContentText      string
+	CustomFields     string
 	CoverImage       string
 	Status           string
 	Author           string
@@ -130,6 +143,7 @@ type PostUpdate struct {
 	SEODescription   string
 	CanonicalURL     string
 	OGImage          string
+	NoIndex          bool
 	Locale           string
 	TranslationGroup string
 	Metadata         string // JSON object; blank → "{}"
@@ -137,14 +151,16 @@ type PostUpdate struct {
 
 // PostFilter is the set of list filters ListPosts and CountPosts share.
 type PostFilter struct {
-	Status       string // "" = any
-	CategoryID   string // "" = any
-	TagID        string // "" = any
-	AuthorID     string // "" = any
-	Locale       string // "" = any
-	ReviewStatus string // "" = any; one of ReviewStatus*
-	Featured     *bool  // nil = any
-	Search       string // "" = any; FTS5 over title, excerpt, content_text
+	Kind           string // "" = any
+	Status         string // "" = any
+	CategoryID     string // "" = any
+	TagID          string // "" = any
+	AuthorID       string // "" = any
+	Featured       *bool  // nil = any
+	Search         string // "" = any; full-text post search
+	TitleSubstring bool   // also match legacy admin title substrings
+	Locale         string // "" = any
+	ReviewStatus   string // "" = any; one of ReviewStatus*
 
 	// PublishedBefore, when non-nil, restricts results to rows with a
 	// non-NULL published_at at or before this time — the public API's
@@ -184,7 +200,12 @@ func CreatePost(ctx context.Context, db DBTX, in NewPost) (Post, error) {
 	}
 
 	now := time.Now().UTC()
+	kind := in.Kind
+	if kind == "" {
+		kind = PostKindPost
+	}
 	p := Post{
+		Kind:             kind,
 		ID:               id,
 		Title:            in.Title,
 		Slug:             in.Slug,
@@ -192,6 +213,7 @@ func CreatePost(ctx context.Context, db DBTX, in NewPost) (Post, error) {
 		ContentJSON:      contentJSONOrDefault(in.ContentJSON),
 		ContentHTML:      in.ContentHTML,
 		ContentText:      in.ContentText,
+		CustomFields:     contentJSONOrDefault(in.CustomFields),
 		CoverImage:       in.CoverImage,
 		Status:           in.Status,
 		Author:           in.Author,
@@ -200,26 +222,25 @@ func CreatePost(ctx context.Context, db DBTX, in NewPost) (Post, error) {
 		SEODescription:   in.SEODescription,
 		CanonicalURL:     in.CanonicalURL,
 		OGImage:          in.OGImage,
+		NoIndex:          in.NoIndex,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 		Locale:           locale,
 		TranslationGroup: in.TranslationGroup,
 		Metadata:         metadataOrDefault(in.Metadata),
 		ReviewStatus:     ReviewStatusNone,
-		CreatedAt:        now,
-		UpdatedAt:        now,
 	}
 
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO posts (
 			id, title, slug, excerpt, content_json, content_html, content_text,
 			cover_image, status, author, featured, seo_title, seo_description,
-			canonical_url, og_image, locale, translation_group, metadata,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			canonical_url, og_image, created_at, updated_at, kind, custom_fields, seo_noindex, locale, translation_group, metadata
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Title, p.Slug, nullString(p.Excerpt), p.ContentJSON, p.ContentHTML, p.ContentText,
 		nullString(p.CoverImage), p.Status, p.Author, boolToInt(p.Featured), nullString(p.SEOTitle),
 		nullString(p.SEODescription), nullString(p.CanonicalURL), nullString(p.OGImage),
-		p.Locale, nullString(p.TranslationGroup), p.Metadata,
-		formatTime(p.CreatedAt), formatTime(p.UpdatedAt),
+		formatTime(p.CreatedAt), formatTime(p.UpdatedAt), p.Kind, p.CustomFields, boolToInt(p.NoIndex), locale, nullString(in.TranslationGroup), metadataOrDefault(in.Metadata),
 	)
 	if err != nil {
 		return Post{}, fmt.Errorf("insert post: %w", err)
@@ -231,21 +252,17 @@ func CreatePost(ctx context.Context, db DBTX, in NewPost) (Post, error) {
 // updated_at), leaving publishing/media columns untouched. Returns
 // ErrNotFound if no such post exists.
 func UpdatePost(ctx context.Context, db DBTX, id string, in PostUpdate) error {
-	locale := in.Locale
-	if locale == "" {
-		locale = "en"
-	}
 	res, err := db.ExecContext(ctx, `
 		UPDATE posts SET
 			title = ?, slug = ?, excerpt = ?, content_json = ?, content_html = ?, content_text = ?,
 			cover_image = ?, status = ?, author = ?, featured = ?, seo_title = ?, seo_description = ?,
-			canonical_url = ?, og_image = ?, locale = ?, translation_group = ?, metadata = ?, updated_at = ?
+			canonical_url = ?, og_image = ?, seo_noindex = ?, updated_at = ?, custom_fields = COALESCE(NULLIF(?, ''), custom_fields),
+			locale = COALESCE(NULLIF(?, ''), locale), translation_group = ?, metadata = COALESCE(NULLIF(?, ''), metadata)
 		WHERE id = ?`,
 		in.Title, in.Slug, nullString(in.Excerpt), contentJSONOrDefault(in.ContentJSON), in.ContentHTML, in.ContentText,
 		nullString(in.CoverImage), in.Status, in.Author, boolToInt(in.Featured), nullString(in.SEOTitle),
-		nullString(in.SEODescription), nullString(in.CanonicalURL), nullString(in.OGImage),
-		locale, nullString(in.TranslationGroup), metadataOrDefault(in.Metadata),
-		formatTime(time.Now().UTC()), id,
+		nullString(in.SEODescription), nullString(in.CanonicalURL), nullString(in.OGImage), boolToInt(in.NoIndex),
+		formatTime(time.Now().UTC()), in.CustomFields, in.Locale, nullString(in.TranslationGroup), in.Metadata, id,
 	)
 	if err != nil {
 		return fmt.Errorf("update post: %w", err)
@@ -307,12 +324,7 @@ func SetPostReview(ctx context.Context, db DBTX, id string, in PostReviewUpdate)
 // behind the scheduled-publish worker's promotion pass.
 func ListDuePosts(ctx context.Context, db DBTX, now time.Time) ([]Post, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, title, slug, excerpt, content_json, content_html, content_text,
-			cover_image, status, author, featured, seo_title, seo_description,
-			canonical_url, og_image, locale, translation_group, metadata,
-			scheduled_for, published_at,
-			review_status, review_note, reviewed_by, reviewed_at, submitted_for_review_at,
-			created_at, updated_at
+		SELECT `+postColumns+`
 		FROM posts
 		WHERE status = ? AND scheduled_for IS NOT NULL AND scheduled_for <= ?
 		ORDER BY scheduled_for ASC, id ASC`,
@@ -352,12 +364,7 @@ func DeletePost(ctx context.Context, db DBTX, id string) error {
 // exists.
 func GetPostByID(ctx context.Context, db DBTX, id string) (Post, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, title, slug, excerpt, content_json, content_html, content_text,
-			cover_image, status, author, featured, seo_title, seo_description,
-			canonical_url, og_image, locale, translation_group, metadata,
-			scheduled_for, published_at,
-			review_status, review_note, reviewed_by, reviewed_at, submitted_for_review_at,
-			created_at, updated_at
+		SELECT `+postColumns+`
 		FROM posts WHERE id = ?`, id)
 	return scanPost(row)
 }
@@ -368,12 +375,7 @@ func GetPostByID(ctx context.Context, db DBTX, id string) (Post, error) {
 // such post exists.
 func GetPostBySlug(ctx context.Context, db DBTX, slug string) (Post, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, title, slug, excerpt, content_json, content_html, content_text,
-			cover_image, status, author, featured, seo_title, seo_description,
-			canonical_url, og_image, locale, translation_group, metadata,
-			scheduled_for, published_at,
-			review_status, review_note, reviewed_by, reviewed_at, submitted_for_review_at,
-			created_at, updated_at
+		SELECT `+postColumns+`
 		FROM posts WHERE slug = ?`, slug)
 	return scanPost(row)
 }
@@ -400,22 +402,21 @@ func PostSlugExists(ctx context.Context, db DBTX, slug, excludeID string) (bool,
 // FTS5 index (title, excerpt, content_text) and ordered primarily by
 // BM25 relevance (title weighted highest), then by the requested sort.
 func ListPosts(ctx context.Context, db DBTX, filter PostFilter, sort PostSortField, sortDesc bool, limit, offset int) ([]Post, error) {
-	from, where, args, useFTS := postQueryParts(filter)
+	_, where, args, _ := postQueryParts(filter)
 	direction := "ASC"
 	if sortDesc {
 		direction = "DESC"
 	}
-
-	orderBy := sortColumn(sort, useFTS)
-	if useFTS {
-		// bm25 weights: title=10, excerpt=5, content_text=1. Lower is better.
-		orderBy = `bm25(posts_fts, 10.0, 5.0, 1.0) ASC, ` + orderBy + ` ` + direction + `, posts.id ` + direction
-	} else {
-		orderBy = orderBy + ` ` + direction + `, id ` + direction
+	orderBy := sortColumn(sort, false) + " " + direction + ", id " + direction
+	sqlDB, isDB := db.(*sql.DB)
+	if expression, ok := BuildFTSQuery(filter.Search); ok && isDB && Dialect(sqlDB) == SQLite && !filter.TitleSubstring {
+		orderBy = `COALESCE((SELECT bm25(posts_fts, 10.0, 5.0, 1.0) FROM posts_fts WHERE posts_fts MATCH ? AND rowid =
+			(SELECT id FROM post_search_ids WHERE post_id = posts.id)), 0), ` + orderBy
+		args = append(args, expression)
 	}
-
-	cols := postSelectColumns(useFTS)
-	query := `SELECT ` + cols + ` FROM ` + from + where +
+	query := `
+		SELECT ` + postColumns + `
+		FROM posts` + where +
 		` ORDER BY ` + orderBy +
 		` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
@@ -457,6 +458,10 @@ func postQueryParts(filter PostFilter) (from, where string, args []any, useFTS b
 	from = "posts"
 	var conds []string
 
+	if filter.Kind != "" {
+		conds = append(conds, "kind = ?")
+		args = append(args, filter.Kind)
+	}
 	if filter.Status != "" {
 		conds = append(conds, "posts.status = ?")
 		args = append(args, filter.Status)
@@ -485,17 +490,10 @@ func postQueryParts(filter PostFilter) (from, where string, args []any, useFTS b
 		conds = append(conds, "posts.featured = ?")
 		args = append(args, boolToInt(*filter.Featured))
 	}
-	if filter.Search != "" {
-		ftsExpr, ok := BuildFTSQuery(filter.Search)
-		if !ok {
-			// Punctuation-only / empty-after-sanitize: match nothing.
-			conds = append(conds, "1 = 0")
-		} else {
-			useFTS = true
-			from = "posts JOIN posts_fts ON posts.rowid = posts_fts.rowid"
-			conds = append(conds, "posts_fts MATCH ?")
-			args = append(args, ftsExpr)
-		}
+	if search := strings.TrimSpace(filter.Search); search != "" {
+		clause, searchArgs := postSearchClause(search, filter.TitleSubstring)
+		conds = append(conds, clause)
+		args = append(args, searchArgs...)
 	}
 	if filter.PublishedBefore != nil {
 		conds = append(conds, "posts.published_at IS NOT NULL AND posts.published_at <= ?")
@@ -506,27 +504,6 @@ func postQueryParts(filter PostFilter) (from, where string, args []any, useFTS b
 		return from, "", args, useFTS
 	}
 	return from, " WHERE " + strings.Join(conds, " AND "), args, useFTS
-}
-
-// postSelectColumns returns the SELECT list for ListPosts. When useFTS is
-// true, columns are qualified with posts. so they do not collide with the
-// identically named FTS columns.
-func postSelectColumns(useFTS bool) string {
-	cols := `id, title, slug, excerpt, content_json, content_html, content_text,
-			cover_image, status, author, featured, seo_title, seo_description,
-			canonical_url, og_image, locale, translation_group, metadata,
-			scheduled_for, published_at,
-			review_status, review_note, reviewed_by, reviewed_at, submitted_for_review_at,
-			created_at, updated_at`
-	if !useFTS {
-		return cols
-	}
-	return `posts.id, posts.title, posts.slug, posts.excerpt, posts.content_json, posts.content_html, posts.content_text,
-			posts.cover_image, posts.status, posts.author, posts.featured, posts.seo_title, posts.seo_description,
-			posts.canonical_url, posts.og_image, posts.locale, posts.translation_group, posts.metadata,
-			posts.scheduled_for, posts.published_at,
-			posts.review_status, posts.review_note, posts.reviewed_by, posts.reviewed_at, posts.submitted_for_review_at,
-			posts.created_at, posts.updated_at`
 }
 
 // sortColumn maps a PostSortField to its ORDER BY column expression. Title
@@ -635,9 +612,15 @@ func GetPostTags(ctx context.Context, db DBTX, postID string) ([]Tag, error) {
 	return tags, nil
 }
 
+const postColumns = `id, title, slug, excerpt, content_json, content_html, content_text,
+			cover_image, status, author, featured, seo_title, seo_description,
+			canonical_url, og_image, scheduled_for, published_at, created_at, updated_at, kind, custom_fields, seo_noindex,
+			locale, translation_group, metadata, review_status, review_note, reviewed_by, reviewed_at, submitted_for_review_at`
+
 func scanPost(row rowScanner) (Post, error) {
 	var (
 		p                    Post
+		noIndex              int
 		excerpt              sql.NullString
 		coverImage           sql.NullString
 		featured             int
@@ -645,25 +628,23 @@ func scanPost(row rowScanner) (Post, error) {
 		seoDesc              sql.NullString
 		canonicalURL         sql.NullString
 		ogImage              sql.NullString
-		translationGroup     sql.NullString
-		metadata             string
 		scheduledFor         sql.NullString
 		publishedAt          sql.NullString
+		createdAt            string
+		updatedAt            string
+		translationGroup     sql.NullString
+		metadata             string
 		reviewNote           sql.NullString
 		reviewedBy           sql.NullString
 		reviewedAt           sql.NullString
 		submittedForReviewAt sql.NullString
-		createdAt            string
-		updatedAt            string
 	)
 
 	err := row.Scan(
 		&p.ID, &p.Title, &p.Slug, &excerpt, &p.ContentJSON, &p.ContentHTML, &p.ContentText,
 		&coverImage, &p.Status, &p.Author, &featured, &seoTitle, &seoDesc,
-		&canonicalURL, &ogImage, &p.Locale, &translationGroup, &metadata,
-		&scheduledFor, &publishedAt,
-		&p.ReviewStatus, &reviewNote, &reviewedBy, &reviewedAt, &submittedForReviewAt,
-		&createdAt, &updatedAt,
+		&canonicalURL, &ogImage, &scheduledFor, &publishedAt, &createdAt, &updatedAt, &p.Kind, &p.CustomFields, &noIndex,
+		&p.Locale, &translationGroup, &metadata, &p.ReviewStatus, &reviewNote, &reviewedBy, &reviewedAt, &submittedForReviewAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Post{}, ErrNotFound
@@ -675,6 +656,7 @@ func scanPost(row rowScanner) (Post, error) {
 	p.Excerpt = stringOrEmpty(excerpt)
 	p.CoverImage = stringOrEmpty(coverImage)
 	p.Featured = featured != 0
+	p.NoIndex = noIndex != 0
 	p.SEOTitle = stringOrEmpty(seoTitle)
 	p.SEODescription = stringOrEmpty(seoDesc)
 	p.CanonicalURL = stringOrEmpty(canonicalURL)

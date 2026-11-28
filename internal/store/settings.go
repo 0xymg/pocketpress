@@ -11,18 +11,21 @@ import (
 // Settings is the single row of the settings table (singleton: id is
 // always 1).
 type Settings struct {
+	AvailableLocales           []string
+	RequireReviewBeforePublish bool
 	SiteName                   string
 	SiteURL                    string
 	AdminTitle                 string
 	Locale                     string
-	AvailableLocales           []string // BCP 47 tags the site publishes content in
 	Timezone                   string
 	DefaultAuthor              string // user ID, "" means unset (NULL in storage)
 	CORSOrigins                []string
 	PublicAPIEnabled           bool
 	PreviewURLTemplate         string
+	PostURLTemplate            string
+	PageURLTemplate            string
 	WebhookUserAgent           string
-	RequireReviewBeforePublish bool
+	SetupStorageDriver         string
 }
 
 // settingsID is the fixed primary key of the singleton settings row.
@@ -34,32 +37,21 @@ const settingsID = 1
 // is intentional — it is what makes "setup cannot run twice" (see the
 // development plan's Phase 2 acceptance criteria) hold at the storage
 // layer instead of relying only on an application-level check.
-func CreateSettings(ctx context.Context, db *sql.DB, s Settings) (Settings, error) {
-	if len(s.AvailableLocales) == 0 {
-		if s.Locale != "" {
-			s.AvailableLocales = []string{s.Locale}
-		} else {
-			s.AvailableLocales = []string{"en"}
-		}
-	}
+func CreateSettings(ctx context.Context, db DBTX, s Settings) (Settings, error) {
 	corsOrigins, err := marshalCORSOrigins(s.CORSOrigins)
-	if err != nil {
-		return Settings{}, err
-	}
-	availableLocales, err := marshalStringList(s.AvailableLocales)
 	if err != nil {
 		return Settings{}, err
 	}
 
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO settings (
-			id, site_name, site_url, admin_title, locale, available_locales, timezone,
+			id, site_name, site_url, admin_title, locale, timezone,
 			default_author, cors_origins, public_api_enabled,
-			preview_url_template, webhook_user_agent, require_review_before_publish
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		settingsID, s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, availableLocales, s.Timezone,
+			preview_url_template, webhook_user_agent, post_url_template, page_url_template, setup_storage_driver, available_locales, require_review_before_publish
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		settingsID, s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, s.Timezone,
 		nullString(s.DefaultAuthor), corsOrigins, boolToInt(s.PublicAPIEnabled),
-		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, boolToInt(s.RequireReviewBeforePublish),
+		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, nullString(s.PostURLTemplate), nullString(s.PageURLTemplate), nullString(s.SetupStorageDriver), settingsLocales(s), boolToInt(s.RequireReviewBeforePublish),
 	)
 	if err != nil {
 		return Settings{}, fmt.Errorf("insert settings: %w", err)
@@ -70,29 +62,31 @@ func CreateSettings(ctx context.Context, db *sql.DB, s Settings) (Settings, erro
 
 // GetSettings returns the singleton settings row. Returns ErrNotFound if
 // setup has not created it yet.
-func GetSettings(ctx context.Context, db *sql.DB) (Settings, error) {
+func GetSettings(ctx context.Context, db DBTX) (Settings, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT site_name, site_url, admin_title, locale, available_locales, timezone,
+		SELECT site_name, site_url, admin_title, locale, timezone,
 			default_author, cors_origins, public_api_enabled,
-			preview_url_template, webhook_user_agent, require_review_before_publish
+			preview_url_template, webhook_user_agent, post_url_template, page_url_template, setup_storage_driver, available_locales, require_review_before_publish
 		FROM settings
 		WHERE id = ?`,
 		settingsID,
 	)
 
 	var (
-		s                          Settings
-		availableLocales           string
-		defaultAuthor              sql.NullString
-		corsOrigins                string
-		publicAPIEnabled           int
-		previewURLTemplate         sql.NullString
-		requireReviewBeforePublish int
+		s                  Settings
+		defaultAuthor      sql.NullString
+		corsOrigins        string
+		publicAPIEnabled   int
+		previewURLTemplate sql.NullString
+		postURLTemplate    sql.NullString
+		pageURLTemplate    sql.NullString
+		setupStorageDriver sql.NullString
+		availableLocales   string
+		requireReview      int
 	)
 
-	err := row.Scan(&s.SiteName, &s.SiteURL, &s.AdminTitle, &s.Locale, &availableLocales, &s.Timezone,
-		&defaultAuthor, &corsOrigins, &publicAPIEnabled, &previewURLTemplate, &s.WebhookUserAgent,
-		&requireReviewBeforePublish,
+	err := row.Scan(&s.SiteName, &s.SiteURL, &s.AdminTitle, &s.Locale, &s.Timezone,
+		&defaultAuthor, &corsOrigins, &publicAPIEnabled, &previewURLTemplate, &s.WebhookUserAgent, &postURLTemplate, &pageURLTemplate, &setupStorageDriver, &availableLocales, &requireReview,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Settings{}, ErrNotFound
@@ -104,11 +98,14 @@ func GetSettings(ctx context.Context, db *sql.DB) (Settings, error) {
 	s.DefaultAuthor = stringOrEmpty(defaultAuthor)
 	s.PublicAPIEnabled = publicAPIEnabled != 0
 	s.PreviewURLTemplate = stringOrEmpty(previewURLTemplate)
-	s.RequireReviewBeforePublish = requireReviewBeforePublish != 0
-
-	if s.AvailableLocales, err = unmarshalStringList(availableLocales); err != nil {
-		return Settings{}, fmt.Errorf("unmarshal available_locales: %w", err)
+	s.PostURLTemplate = stringOrEmpty(postURLTemplate)
+	s.PageURLTemplate = stringOrEmpty(pageURLTemplate)
+	s.SetupStorageDriver = stringOrEmpty(setupStorageDriver)
+	s.RequireReviewBeforePublish = requireReview != 0
+	if err := json.Unmarshal([]byte(availableLocales), &s.AvailableLocales); err != nil {
+		return Settings{}, err
 	}
+
 	if s.CORSOrigins, err = unmarshalCORSOrigins(corsOrigins); err != nil {
 		return Settings{}, err
 	}
@@ -123,21 +120,16 @@ func UpdateSettings(ctx context.Context, db *sql.DB, s Settings) error {
 	if err != nil {
 		return err
 	}
-	availableLocales, err := marshalStringList(s.AvailableLocales)
-	if err != nil {
-		return err
-	}
 
 	res, err := db.ExecContext(ctx, `
 		UPDATE settings SET
-			site_name = ?, site_url = ?, admin_title = ?, locale = ?, available_locales = ?, timezone = ?,
+			site_name = ?, site_url = ?, admin_title = ?, locale = ?, timezone = ?,
 			default_author = ?, cors_origins = ?, public_api_enabled = ?,
-			preview_url_template = ?, webhook_user_agent = ?, require_review_before_publish = ?
+			preview_url_template = ?, webhook_user_agent = ?, post_url_template = ?, page_url_template = ?, available_locales = ?, require_review_before_publish = ?
 		WHERE id = ?`,
-		s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, availableLocales, s.Timezone,
+		s.SiteName, s.SiteURL, s.AdminTitle, s.Locale, s.Timezone,
 		nullString(s.DefaultAuthor), corsOrigins, boolToInt(s.PublicAPIEnabled),
-		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, boolToInt(s.RequireReviewBeforePublish),
-		settingsID,
+		nullString(s.PreviewURLTemplate), s.WebhookUserAgent, nullString(s.PostURLTemplate), nullString(s.PageURLTemplate), settingsLocales(s), boolToInt(s.RequireReviewBeforePublish), settingsID,
 	)
 	if err != nil {
 		return fmt.Errorf("update settings: %w", err)
@@ -149,7 +141,7 @@ func UpdateSettings(ctx context.Context, db *sql.DB, s Settings) error {
 // at least one active owner exists, and the singleton settings row exists.
 // Both must hold, since setup creates them together (see the development
 // plan's "After setup" sequence).
-func IsInitialized(ctx context.Context, db *sql.DB) (bool, error) {
+func IsInitialized(ctx context.Context, db DBTX) (bool, error) {
 	var ownerExists bool
 	if err := db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM users WHERE role = ? AND active = 1)`, RoleOwner,
@@ -170,36 +162,48 @@ func IsInitialized(ctx context.Context, db *sql.DB) (bool, error) {
 	return settingsExists, nil
 }
 
+// GetSetupStorageDriver returns the installer choice, or an empty string
+// when uploads should use the deployment's default.
+func GetSetupStorageDriver(ctx context.Context, db DBTX) (string, error) {
+	var driver sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT setup_storage_driver FROM settings WHERE id = ?`, settingsID).Scan(&driver)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get setup storage driver: %w", err)
+	}
+	return stringOrEmpty(driver), nil
+}
+
 func marshalCORSOrigins(origins []string) (string, error) {
-	return marshalStringList(origins)
+	if origins == nil {
+		origins = []string{}
+	}
+	b, err := json.Marshal(origins)
+	if err != nil {
+		return "", fmt.Errorf("marshal cors_origins: %w", err)
+	}
+	return string(b), nil
 }
 
 func unmarshalCORSOrigins(raw string) ([]string, error) {
-	origins, err := unmarshalStringList(raw)
-	if err != nil {
+	var origins []string
+	if err := json.Unmarshal([]byte(raw), &origins); err != nil {
 		return nil, fmt.Errorf("unmarshal cors_origins: %w", err)
 	}
 	return origins, nil
 }
 
-func marshalStringList(items []string) (string, error) {
-	if items == nil {
-		items = []string{}
+func settingsLocales(s Settings) string {
+	locales := s.AvailableLocales
+	if len(locales) == 0 {
+		locale := s.Locale
+		if locale == "" {
+			locale = "en"
+		}
+		locales = []string{locale}
 	}
-	b, err := json.Marshal(items)
-	if err != nil {
-		return "", fmt.Errorf("marshal string list: %w", err)
-	}
-	return string(b), nil
-}
-
-func unmarshalStringList(raw string) ([]string, error) {
-	var items []string
-	if err := json.Unmarshal([]byte(raw), &items); err != nil {
-		return nil, err
-	}
-	if items == nil {
-		items = []string{}
-	}
-	return items, nil
+	raw, _ := json.Marshal(locales)
+	return string(raw)
 }

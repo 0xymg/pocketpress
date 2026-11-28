@@ -137,8 +137,8 @@
 				title: post.title,
 				slug: post.slug,
 				status: post.status,
-				locale: post.locale,
-				author: { id: post.author.id, name: post.author.name, slug: post.author.slug },
+				locale: post.locale ?? 'en',
+				author: { id: post.author.id, name: post.author.name, slug: post.author.slug ?? '' },
 				at,
 				scheduled_for: post.scheduled_for,
 				published_at: post.published_at

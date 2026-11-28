@@ -4,11 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
+	"strings"
 
 	"github.com/pocketpress/pocketpress/internal/content"
 	"github.com/pocketpress/pocketpress/internal/http/middleware"
@@ -31,7 +32,7 @@ const postDetailCacheControl = "public, max-age=0, must-revalidate"
 
 // listPosts handles GET /api/v1/posts: a filtered, sorted, paginated page
 // of publicly-visible posts.
-func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request, kind string) {
 	q := r.URL.Query()
 
 	catID, catOK, err := h.resolveCategoryFilter(r.Context(), q.Get("category"))
@@ -44,35 +45,35 @@ func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, err)
 		return
 	}
-	authorID, authorOK, err := h.resolveAuthorFilter(r.Context(), q.Get("author"))
+
+	// A category/tag filter naming an unknown slug can never match any
+	// post; short-circuit to an empty page rather than falling through to
+	// an unfiltered (or wrongly-filtered) query.
+	if !catOK || !tagOK {
+		h.writePostList(w, r, nil, parsePage(q), parsePerPage(q), 0)
+		return
+	}
+
+	authorID, authorOK, err := h.content.ResolveAuthorFilter(r.Context(), q.Get("author"))
 	if err != nil {
 		h.serverError(w, err)
 		return
 	}
-
-	// A category/tag/author filter naming an unknown value can never match
-	// any post; short-circuit to an empty page rather than falling through
-	// to an unfiltered (or wrongly-filtered) query.
-	if !catOK || !tagOK || !authorOK {
+	locale, localeOK := parseLocaleFilter(q.Get("locale"))
+	if !authorOK || !localeOK {
 		h.writePostList(w, r, nil, parsePage(q), parsePerPage(q), 0)
 		return
 	}
-
-	localeFilter, localeOK := parseLocaleFilter(q.Get("locale"))
-	if !localeOK {
-		h.writePostList(w, r, nil, parsePage(q), parsePerPage(q), 0)
-		return
-	}
-
 	query := content.PublicPostListQuery{
+		Kind:       kind,
 		Page:       parsePage(q),
 		PerPage:    parsePerPage(q),
 		CategoryID: catID,
 		TagID:      tagID,
 		Featured:   parseFeatured(q.Get("featured")),
 		AuthorID:   authorID,
-		Locale:     localeFilter,
-		Search:     q.Get("q"),
+		Locale:     locale,
+		Search:     searchQuery(q),
 	}
 	query.Sort, query.SortDesc = parseSort(q.Get("sort"))
 
@@ -86,18 +87,27 @@ func (h *Handler) listPosts(w http.ResponseWriter, r *http.Request) {
 
 // getPost handles GET /api/v1/posts/{slug}: a single publicly-visible post,
 // with ETag / If-None-Match support.
-func (h *Handler) getPost(w http.ResponseWriter, r *http.Request) {
-	p, err := h.content.GetPublicPostBySlug(r.Context(), r.PathValue("slug"))
+func (h *Handler) getPost(w http.ResponseWriter, r *http.Request, kind string) {
+	p, err := h.content.GetPublicContentBySlug(r.Context(), r.PathValue("slug"), kind)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			h.postNotFound(w)
+			if kind == store.PostKindPage {
+				h.writeError(w, http.StatusNotFound, "page_not_found", "The requested page was not found.")
+			} else {
+				h.postNotFound(w)
+			}
 			return
 		}
 		h.serverError(w, err)
 		return
 	}
 
-	etag := postETag(p.Row)
+	data, err := h.expandSingleFormEmbed(r.Context(), toPostDTO(p))
+	if err != nil {
+		h.serverError(w, err)
+		return
+	}
+	etag := postETag(data)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", resolveCacheControl(r.Context(), postDetailCacheControl))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -107,7 +117,7 @@ func (h *Handler) getPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{"data": toPostDTO(p)})
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
 // writePostList maps posts to the public list envelope and writes it.
@@ -121,16 +131,26 @@ func (h *Handler) writePostList(w http.ResponseWriter, r *http.Request, posts []
 		totalPages = (totalItems + perPage - 1) / perPage
 	}
 	meta := metaDTO{Page: page, PerPage: perPage, TotalItems: totalItems, TotalPages: totalPages}
-	h.writeListData(w, r, http.StatusOK, listCacheControl, dtos, meta)
+	hasEmbeds, err := h.expandFormEmbeds(r.Context(), dtos)
+	if err != nil {
+		h.serverError(w, err)
+		return
+	}
+	cacheControl := listCacheControl
+	if hasEmbeds {
+		cacheControl = postDetailCacheControl
+	}
+	if strings.TrimSpace(r.URL.Query().Get("search")) != "" {
+		cacheControl = "no-store"
+	}
+	h.writeListData(w, r, http.StatusOK, cacheControl, dtos, meta)
 }
 
-// postETag builds the post detail endpoint's ETag: a quoted hex SHA-256 of
-// the post's id concatenated with its updated_at timestamp. Any change to
-// the post (which always bumps updated_at) changes the ETag; the id keeps
-// two posts from ever colliding even if their updated_at happened to
-// match.
-func postETag(row store.Post) string {
-	sum := sha256.Sum256([]byte(row.ID + row.UpdatedAt.UTC().Format(time.RFC3339)))
+// postETag hashes the representation so updates within the same second
+// and changes to hydrated metadata both invalidate cached responses.
+func postETag(post postDTO) string {
+	body, _ := json.Marshal(post)
+	sum := sha256.Sum256(body)
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
@@ -166,12 +186,6 @@ func (h *Handler) resolveTagFilter(ctx context.Context, slug string) (id string,
 	return tg.ID, true, nil
 }
 
-// resolveAuthorFilter resolves an optional "author" query parameter (user
-// id or public author slug) to a user id.
-func (h *Handler) resolveAuthorFilter(ctx context.Context, author string) (id string, ok bool, err error) {
-	return h.content.ResolveAuthorFilter(ctx, author)
-}
-
 // parsePage parses the "page" query parameter, defaulting to 1 for an
 // empty, unparseable or non-positive value.
 func parsePage(q url.Values) int {
@@ -197,20 +211,6 @@ func parsePositiveInt(s string, def int) int {
 		return def
 	}
 	return n
-}
-
-// parseLocaleFilter normalizes an optional locale query param. Empty means
-// no filter (ok=true, locale=""). A malformed tag means no post can match
-// (ok=false).
-func parseLocaleFilter(raw string) (locale string, ok bool) {
-	if raw == "" {
-		return "", true
-	}
-	normalized, valid := content.NormalizeLocale(raw)
-	if !valid {
-		return "", false
-	}
-	return normalized, true
 }
 
 // parseFeatured parses the "featured" query parameter ("true"/"false").
@@ -240,4 +240,21 @@ func parseSort(s string) (store.PostSortField, bool) {
 	default:
 		return store.PostSortPublishedAt, true
 	}
+}
+func parseLocaleFilter(raw string) (locale string, ok bool) {
+	if raw == "" {
+		return "", true
+	}
+	normalized, valid := content.NormalizeLocale(raw)
+	if !valid {
+		return "", false
+	}
+	return normalized, true
+}
+
+func searchQuery(q url.Values) string {
+	if s := q.Get("search"); s != "" {
+		return s
+	}
+	return q.Get("q")
 }

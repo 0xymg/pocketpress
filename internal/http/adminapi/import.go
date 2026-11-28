@@ -28,7 +28,7 @@ const maxImportMultipartBytes = 10 << 20 // 10 MiB
 //
 // Response 200: {"imported":[...], "failed":[...]} — partial success is
 // intentional so a bulk import can continue past one bad file.
-func (h *Handler) importMarkdown(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) importMarkdownBatch(w http.ResponseWriter, r *http.Request) {
 	user, ok := middleware.UserFromContext(r.Context())
 	if !ok {
 		middleware.WriteError(w, http.StatusUnauthorized, "unauthorized", "Authentication required.")
@@ -40,7 +40,7 @@ func (h *Handler) importMarkdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := h.content.ImportMarkdown(r.Context(), items, user.ID)
+	results, err := h.content.ImportMarkdownBatch(r.Context(), items, user.ID)
 	if err != nil {
 		var ve *content.ValidationError
 		if errors.As(err, &ve) {

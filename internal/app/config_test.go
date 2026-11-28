@@ -95,6 +95,13 @@ func TestConfigValidateDevelopmentSkipsSecretChecks(t *testing.T) {
 	}
 }
 
+func TestConfigRejectsMistypedEnvironment(t *testing.T) {
+	cfg := LoadConfig(fakeEnv(map[string]string{"PP_ENV": "prodution"}))
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "PP_ENV") {
+		t.Fatalf("Validate() = %v, want an error naming PP_ENV", err)
+	}
+}
+
 // TestConfigValidatePublicURL confirms a set PP_PUBLIC_URL must be an http(s)
 // URL with a host, regardless of environment, while an unset value is allowed.
 func TestConfigValidatePublicURL(t *testing.T) {
