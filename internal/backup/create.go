@@ -73,13 +73,20 @@ func Create(ctx context.Context, opts CreateOptions) (Result, error) {
 		return Result{}, fmt.Errorf("backup: create output directory: %w", err)
 	}
 
-	if err := writeArchive(outPath, dbCopyPath, opts, now); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".pocketpress-backup-*")
+	if err != nil {
+		return Result{}, fmt.Errorf("backup: create temporary archive: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if err := writeArchive(tmp, dbCopyPath, opts, now); err != nil {
 		return Result{}, err
 	}
-
-	info, err := os.Stat(outPath)
+	info, err := os.Stat(tmp.Name())
 	if err != nil {
 		return Result{}, fmt.Errorf("backup: stat archive: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), outPath); err != nil {
+		return Result{}, fmt.Errorf("backup: publish archive: %w", err)
 	}
 	return Result{Path: outPath, Size: info.Size()}, nil
 }
@@ -135,14 +142,10 @@ func defaultArchiveName(now time.Time) string {
 	return fmt.Sprintf("pocketpress-backup-%s.zip", now.Format(backupTimestampLayout))
 }
 
-// writeArchive writes the zip archive at outPath: the vacuumed database
+// writeArchive writes the zip archive to f and closes it: the vacuumed database
 // copy at dbCopyPath as DBEntry, every file under <DataDir>/uploads as
 // UploadsPrefix entries, and a manifest.json built from opts and now.
-func writeArchive(outPath, dbCopyPath string, opts CreateOptions, now time.Time) (err error) {
-	f, err := os.Create(outPath)
-	if err != nil {
-		return fmt.Errorf("backup: create archive: %w", err)
-	}
+func writeArchive(f *os.File, dbCopyPath string, opts CreateOptions, now time.Time) (err error) {
 	defer func() {
 		if cerr := f.Close(); err == nil {
 			err = cerr

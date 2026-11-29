@@ -1,0 +1,68 @@
+name: Public beta release
+
+on:
+  push:
+    tags:
+      - 'v*-beta.*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    name: Package Linux binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - run: npm ci --prefix admin && npm run build --prefix admin
+      - name: Build archives
+        shell: bash
+        run: |
+          mkdir artifacts staging
+          version="${GITHUB_REF_NAME#v}"
+          cp LICENSE README.md staging/
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X github.com/pocketpress/pocketpress/internal/app.Version=$version" \
+              -o staging/pocketpress ./cmd/pocketpress
+            tar -C staging -czf "artifacts/pocketpress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" .
+          done
+          cd artifacts
+          sha256sum ./*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-archives
+          path: artifacts/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub prerelease
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-archives
+          path: artifacts
+      - name: Publish verified prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes \
+            --title "PocketPress ${GITHUB_REF_NAME}"

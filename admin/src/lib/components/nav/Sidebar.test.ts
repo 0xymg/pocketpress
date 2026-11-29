@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { auth } from '$lib/auth.svelte';
 import Sidebar from './Sidebar.svelte';
 
@@ -14,7 +14,10 @@ const OWNER = {
 };
 
 describe('Sidebar', () => {
-	afterEach(() => { auth.user = null; });
+	afterEach(() => {
+		auth.user = null;
+		vi.unstubAllGlobals();
+	});
 
 	it('expands the Posts submenu without navigating', async () => {
 		auth.user = { ...OWNER, role: 'editor' };
@@ -48,6 +51,37 @@ describe('Sidebar', () => {
 		expect(screen.queryByRole('link', { name: 'Users' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Media' })).toBeInTheDocument();
+	});
+
+	it('rotates the settings gear when the pointer enters its link', async () => {
+		auth.user = OWNER;
+		render(Sidebar, { pathname: '/' });
+		const link = screen.getByRole('link', { name: 'Settings' });
+		const svg = link.querySelector('svg')!;
+		const play = vi.fn(() => ({ cancel: vi.fn() }));
+		Object.defineProperty(svg, 'animate', { value: play });
+
+		await fireEvent.pointerEnter(link);
+
+		expect(play).toHaveBeenCalledWith(
+			[{ transform: 'rotate(0deg)' }, { transform: 'rotate(90deg)' }, { transform: 'rotate(180deg)' }],
+			expect.objectContaining({ duration: 1250 })
+		);
+	});
+
+	it('keeps the icon still when reduced motion is requested', async () => {
+		vi.stubGlobal('matchMedia', () => ({
+			matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn()
+		}));
+		auth.user = OWNER;
+		render(Sidebar, { pathname: '/' });
+		const link = screen.getByRole('link', { name: 'Settings' });
+		const play = vi.fn();
+		Object.defineProperty(link.querySelector('svg')!, 'animate', { value: play });
+
+		await fireEvent.pointerEnter(link);
+
+		expect(play).not.toHaveBeenCalled();
 	});
 
 	it('marks the active child and keeps its parent open', () => {

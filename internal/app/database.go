@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pocketpress/pocketpress/internal/auth"
 	"github.com/pocketpress/pocketpress/internal/backup"
@@ -192,28 +193,9 @@ func (r *databaseRuntime) Initialize(ctx context.Context, connection auth.SetupC
 	if current != store.SQLite {
 		return failure("database_driver", "The database for this installation has already been selected.")
 	}
-	address := r.cfg.databaseAddress(engine)
-	var enteredAddress string
-	if address == "" {
-		submitted := sha256.Sum256([]byte(connection.Token))
-		configured := sha256.Sum256([]byte(r.cfg.SetupToken))
-		if r.cfg.SetupToken == "" || subtle.ConstantTimeCompare(submitted[:], configured[:]) != 1 {
-			return failure("database_setup_token", "Enter the setup token configured on the server.")
-		}
-		enteredAddress = strings.TrimSpace(connection.Address)
-		if enteredAddress == "" {
-			return failure("database_connection", "Enter a database connection string.")
-		}
-		address = enteredAddress
-	}
-
-	st, err := store.OpenDatabase(ctx, r.cfg.DataDir, engine, address)
+	st, enteredAddress, err := r.openSetupConnection(ctx, connection)
 	if err != nil {
-		field := "database_driver"
-		if enteredAddress != "" {
-			field = "database_connection"
-		}
-		return failure(field, "Could not connect. Check the database connection settings.")
+		return store.User{}, "", err
 	}
 	adopted := false
 	defer func() {
@@ -239,6 +221,69 @@ func (r *databaseRuntime) Initialize(ctx context.Context, connection auth.SetupC
 	r.install(st)
 	adopted = true
 	return auth.NewService(st.DB(), r.logger).Setup(ctx, in)
+}
+
+func (r *databaseRuntime) TestConnection(ctx context.Context, connection auth.SetupConnection) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	r.mu.Lock()
+	active, started := r.active, r.started
+	r.mu.Unlock()
+	if !started {
+		return fmt.Errorf("setup service is shutting down")
+	}
+	initialized, err := store.IsInitialized(ctx, active.DB())
+	if err != nil {
+		return err
+	}
+	if initialized {
+		return auth.ErrAlreadyInitialized
+	}
+	current := store.Dialect(active.DB())
+	if connection.Driver == current {
+		if err := active.DB().PingContext(ctx); err != nil {
+			return &auth.SetupDatabaseError{Field: "database_driver", Message: "Could not connect to the selected database."}
+		}
+		return nil
+	}
+	if current != store.SQLite {
+		return &auth.SetupDatabaseError{Field: "database_driver", Message: "The database for this installation has already been selected."}
+	}
+	st, _, err := r.openSetupConnection(ctx, connection)
+	if err != nil {
+		return err
+	}
+	return st.Close()
+}
+
+func (r *databaseRuntime) openSetupConnection(ctx context.Context, connection auth.SetupConnection) (*store.Store, string, error) {
+	failure := func(field, message string) (*store.Store, string, error) {
+		return nil, "", &auth.SetupDatabaseError{Field: field, Message: message}
+	}
+	engine := connection.Driver
+	if engine != store.PostgreSQL && engine != store.MySQL {
+		return failure("database_driver", "Select a supported database.")
+	}
+	address := r.cfg.databaseAddress(engine)
+	var enteredAddress string
+	field := "database_driver"
+	if address == "" {
+		submitted := sha256.Sum256([]byte(connection.Token))
+		configured := sha256.Sum256([]byte(r.cfg.SetupToken))
+		if r.cfg.SetupToken == "" || subtle.ConstantTimeCompare(submitted[:], configured[:]) != 1 {
+			return failure("database_setup_token", "Enter the setup token configured for this installation.")
+		}
+		enteredAddress = strings.TrimSpace(connection.Address)
+		if enteredAddress == "" {
+			return failure("database_connection", "Enter a database connection string.")
+		}
+		address, field = enteredAddress, "database_connection"
+	}
+	st, err := store.OpenDatabase(ctx, r.cfg.DataDir, engine, address)
+	if err != nil {
+		return failure(field, "Could not connect. Check the database connection settings.")
+	}
+	return st, enteredAddress, nil
 }
 
 func (c Config) saveDatabaseDriver(engine, enteredAddress string) error {

@@ -1,8 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { auth } from '$lib/auth.svelte';
+import { goto } from '$app/navigation';
 import Page from './+page.svelte';
+
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
 const OWNER = {
 	id: 'owner-1',
@@ -56,11 +59,21 @@ function routedFetch(overrides: {
 	duplicate?: () => ReturnType<typeof jsonResponse>;
 	delete?: () => ReturnType<typeof jsonResponse>;
 	categories?: () => ReturnType<typeof jsonResponse>;
+	templates?: () => ReturnType<typeof jsonResponse>;
+	saveTemplate?: () => ReturnType<typeof jsonResponse>;
+	useTemplate?: () => ReturnType<typeof jsonResponse>;
 }) {
 	return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		const method = (init?.method ?? 'GET').toUpperCase();
 
+		if (url === '/api/admin/v1/templates') {
+			if (method === 'POST' && overrides.saveTemplate) return overrides.saveTemplate();
+			if (method === 'GET' && overrides.templates) return overrides.templates();
+		}
+		if (method === 'POST' && url === '/api/admin/v1/templates/template-a/create-post' && overrides.useTemplate) {
+			return overrides.useTemplate();
+		}
 		if (url.startsWith('/api/admin/v1/categories')) {
 			return (overrides.categories ?? (() => jsonResponse(200, true, { categories: [] })))();
 		}
@@ -80,6 +93,7 @@ function routedFetch(overrides: {
 describe('Posts list', () => {
 	beforeEach(() => {
 		auth.user = OWNER;
+		vi.mocked(goto).mockReset();
 	});
 
 	afterEach(() => {
@@ -124,6 +138,51 @@ describe('Posts list', () => {
 
 		expect(await screen.findByRole('menuitem', { name: 'Import Markdown' })).toHaveAttribute('href', '/posts/import');
 		expect(screen.getByRole('menuitem', { name: 'Import Ghost or WordPress' })).toHaveAttribute('href', '/posts/import/export');
+	});
+
+	it('creates a draft from a template and opens its editor', async () => {
+		const fetchMock = routedFetch({
+			templates: () => jsonResponse(200, true, { templates: [{ id: 'template-a', name: 'Changelog' }] }),
+			useTemplate: () => jsonResponse(201, true, { post: { id: 'new-draft', status: 'draft' } })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+
+		expect(fetchMock.mock.calls.some(([url]) => url === '/api/admin/v1/templates')).toBe(false);
+		await fireEvent.keyDown(screen.getByRole('button', { name: 'New from template' }), { key: 'Enter' });
+		await fireEvent.click(await screen.findByRole('menuitem', { name: 'Changelog' }));
+
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/posts/new-draft'));
+		expect(fetchMock).toHaveBeenCalledWith(
+			'/api/admin/v1/templates/template-a/create-post',
+			expect.objectContaining({ method: 'POST' })
+		);
+	});
+
+	it('saves the selected post as a named template', async () => {
+		const fetchMock = routedFetch({
+			saveTemplate: () => jsonResponse(201, true, { template: { id: 'template-a', name: 'Release notes' } }),
+			templates: () => jsonResponse(200, true, { templates: [{ id: 'template-a', name: 'Release notes' }] })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+
+		const row = (await screen.findByText(POST_B.title)).closest('tr')!;
+		await fireEvent.click(within(row).getByRole('button', { name: 'Save as template' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Save as template' });
+		const input = within(dialog).getByLabelText('Template name');
+		expect(input).toHaveValue(`${POST_B.title} template`);
+		await fireEvent.input(input, { target: { value: 'Release notes' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save template' }));
+
+		expect(await screen.findByText('Saved “Release notes” as a template.')).toBeInTheDocument();
+		expect(fetchMock).toHaveBeenCalledWith('/api/admin/v1/templates', expect.objectContaining({
+			method: 'POST',
+			body: JSON.stringify({ name: 'Release notes', from_post: POST_B.id })
+		}));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await fireEvent.keyDown(screen.getByRole('button', { name: 'New from template' }), { key: 'Enter' });
+		expect(await screen.findByRole('menuitem', { name: 'Release notes' })).toBeInTheDocument();
 	});
 
 	it('requests status=draft when the status filter changes', async () => {

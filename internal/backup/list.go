@@ -41,7 +41,7 @@ func List(dataDir string) ([]Entry, error) {
 
 	var entries []Entry
 	for _, f := range files {
-		if f.IsDir() || filepath.Ext(f.Name()) != ".zip" {
+		if !f.Type().IsRegular() || filepath.Ext(f.Name()) != ".zip" {
 			continue
 		}
 		path := filepath.Join(dir, f.Name())

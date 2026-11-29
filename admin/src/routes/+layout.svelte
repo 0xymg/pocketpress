@@ -1,8 +1,8 @@
 <script lang="ts">
 	import '../app.css';
-	import favicon from '$lib/assets/favicon.svg';
+	import favicon from '$lib/assets/pocketpress-rounded.svg';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import { auth } from '$lib/auth.svelte';
 	import { decideRoute, isHostedForm } from '$lib/route-guard';
 	import AppShell from '$lib/components/nav/AppShell.svelte';
@@ -10,6 +10,9 @@
 	let { children } = $props();
 
 	const pathname = $derived(page.url.pathname);
+	const pagePending = $derived(
+		!navigating.willUnload && !!navigating.to && navigating.to.url.pathname !== pathname
+	);
 	const publicForm = $derived(isHostedForm(pathname));
 	let bootstrapped = false;
 
@@ -53,7 +56,7 @@
 {:else if isChromeless}
 	{@render children()}
 {:else if auth.user}
-	<AppShell {pathname}>
+	<AppShell {pathname} {pagePending}>
 		{@render children()}
 	</AppShell>
 {:else}

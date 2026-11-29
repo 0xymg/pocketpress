@@ -1,13 +1,11 @@
 <script lang="ts">
 	import AnimateHugeicon from '$lib/components/icons/AnimateHugeicon.svelte';
 	import { NAV_ICONS, NAV_ICON_SIZE, NAV_ICON_STROKE_WIDTH } from '$lib/nav-icons';
-	import Icon from '$lib/components/ui/icon/Icon.svelte';
 	import { cn } from '$lib/utils.js';
 	import { auth } from '$lib/auth.svelte';
 	import { activeKeyFromPath, NAV_ITEMS, type NavItem, type NavKey } from '$lib/nav';
 
 	let { pathname, onNavigate }: { pathname: string; onNavigate?: () => void } = $props();
-	const icons = { calendar: 'journal', templates: 'journal', profile: 'users', dashboard: 'grid', posts: 'journal', pages: 'pages', reviews: 'shieldCheck', media: 'mediaImage', forms: 'form', users: 'users', settings: 'settings' } as const;
 	const id = $props.id();
 	const activeKey = $derived(activeKeyFromPath(pathname));
 	const visibleItems = $derived(NAV_ITEMS.filter((item) => !item.ownerOnly || auth.user?.role === 'owner'));
@@ -30,6 +28,7 @@
 <nav class="h-full min-h-0 w-full overflow-y-auto px-3.5 pt-1.5 pb-4 compact:px-2.5" aria-label="Primary">
 	<ul class="space-y-0.5">
 		{#each visibleItems as item (item.key)}
+			{@const navIcon = NAV_ICONS[item.key]}
 			{@const active = isActive(item)}
 			{@const expanded = isExpanded(item)}
 			<li class={item.key === 'users' ? 'mt-3 border-t border-border pt-3' : ''}>
@@ -38,16 +37,19 @@
 					active ? 'bg-accent font-medium text-accent-foreground' : 'text-muted-foreground hover:bg-control-hover hover:text-foreground'
 				)}>
 					<a
+						data-animate-icon-root
 						href={item.href}
 						onclick={onNavigate}
 						aria-current={!item.children && active ? 'page' : undefined}
 						class="flex min-h-8 min-w-0 flex-1 items-center gap-2.5 rounded-sm px-2.5 outline-none compact:min-h-7 compact:gap-2 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary"
 					>
-						{#if NAV_ICONS[item.key]}
-							<AnimateHugeicon icon={NAV_ICONS[item.key]!} size={NAV_ICON_SIZE} strokeWidth={NAV_ICON_STROKE_WIDTH} class="shrink-0" />
-						{:else}
-							<Icon name={icons[item.key]} class="size-[15px] shrink-0 opacity-85" />
-						{/if}
+						<AnimateHugeicon
+							icon={navIcon.icon}
+							motion={navIcon.motion}
+							size={NAV_ICON_SIZE}
+							strokeWidth={NAV_ICON_STROKE_WIDTH}
+							class="shrink-0"
+						/>
 						{item.label}
 					</a>
 					{#if item.children}

@@ -162,11 +162,33 @@ export function getSetupStatus(): Promise<SetupStatus> {
 	return adminFetch<SetupStatus>('/setup/status');
 }
 
+export function testSetupDatabase(payload: Pick<SetupPayload, 'database_driver' | 'database_connection' | 'database_setup_token'>): Promise<void> {
+	return adminFetch('/setup/database/test', { method: 'POST', body: JSON.stringify(payload) });
+}
+
 export function submitSetup(payload: SetupPayload): Promise<{ user: User }> {
 	return adminFetch<{ user: User }>('/setup', {
 		method: 'POST',
 		body: JSON.stringify(payload)
 	});
+}
+
+export interface BackupArchive {
+	name: string;
+	size: number;
+	created_at: string;
+}
+
+export function listBackups(): Promise<{ archives: BackupArchive[]; can_create: boolean }> {
+	return adminFetch('/backups');
+}
+
+export function createBackup(): Promise<BackupArchive> {
+	return adminFetch('/backups', { method: 'POST', body: '{}' });
+}
+
+export function backupDownloadURL(name: string): string {
+	return `${ADMIN_API_BASE}/backups/${encodeURIComponent(name)}`;
 }
 
 export function login(payload: LoginPayload): Promise<{ user: User }> {

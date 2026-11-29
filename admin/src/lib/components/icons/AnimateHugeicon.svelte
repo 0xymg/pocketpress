@@ -1,103 +1,89 @@
 <script lang="ts">
-	/**
-	 * Svelte adaptation of Animate UI's Hugeicons Animate triggers
-	 * (https://animate-ui.com/docs/icons/hugeicons + get-started).
-	 *
-	 * Animate UI ships React + Motion icon files via the shadcn CLI. PocketPress
-	 * admin is SvelteKit, so we keep the Hugeicons free stroke-rounded set and
-	 * mirror animateOnHover / animateOnTap with the Web Animations API. When a
-	 * parent carries data-animate-icon-root (e.g. a nav link), that parent's
-	 * pointer events drive the animation — same idea as AnimateIcon asChild.
-	 */
 	import { onMount } from 'svelte';
 	import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/svelte';
+	import type { IconMotion } from '$lib/nav-icons';
 
 	let {
 		icon,
+		motion,
 		size = 16,
 		strokeWidth = 2,
-		color = 'currentColor',
-		animateOnHover = true,
-		animateOnTap = true,
 		class: className = ''
 	}: {
 		icon: IconSvgElement;
+		motion: IconMotion[];
 		size?: number;
 		strokeWidth?: number;
-		color?: string;
-		animateOnHover?: boolean;
-		animateOnTap?: boolean;
 		class?: string;
 	} = $props();
 
-	let root: HTMLSpanElement | undefined = $state();
-	let prefersReducedMotion = $state(false);
-
-	function targetSvg(): Element | null {
-		return root?.querySelector('svg') ?? null;
-	}
-
-	function play() {
-		if (prefersReducedMotion) return;
-		const svg = targetSvg();
-		if (!svg || !(svg instanceof Element)) return;
-		svg.getAnimations().forEach((a) => a.cancel());
-		svg.animate(
-			[
-				{ transform: 'translateY(0px) rotate(0deg)' },
-				{ transform: 'translateY(-1.5px) rotate(-7deg)' },
-				{ transform: 'translateY(0px) rotate(5deg)' },
-				{ transform: 'translateY(-0.5px) rotate(-2deg)' },
-				{ transform: 'translateY(0px) rotate(0deg)' }
-			],
-			{ duration: 450, easing: 'ease-in-out' }
-		);
-	}
+	let root: HTMLSpanElement;
 
 	onMount(() => {
-		const mq =
-			typeof window.matchMedia === 'function'
-				? window.matchMedia('(prefers-reduced-motion: reduce)')
-				: null;
-		prefersReducedMotion = mq?.matches ?? false;
-		const onChange = () => {
-			prefersReducedMotion = mq?.matches ?? false;
-		};
-		mq?.addEventListener('change', onChange);
+		const host = root.closest('[data-animate-icon-root]') ?? root;
+		const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+		let running: Animation[] = [];
 
-		const host =
-			(root?.closest('[data-animate-icon-root]') as HTMLElement | null) ?? root ?? null;
-		if (!host) {
-			return () => mq?.removeEventListener('change', onChange);
+		function stop() {
+			for (const animation of running) animation.cancel();
+			running = [];
 		}
 
-		const onEnter = () => {
-			if (animateOnHover) play();
-		};
-		const onDown = () => {
-			if (animateOnTap) play();
-		};
-
-		if (animateOnHover) {
-			host.addEventListener('pointerenter', onEnter);
+		function play() {
+			if (reducedMotion?.matches) return;
+			const svg = root.querySelector('svg');
+			if (!svg || typeof svg.animate !== 'function') return;
+			stop();
+			for (const { target, frames, duration, delay, drawStroke } of motion) {
+				const node = target === 'icon' ? svg : svg.children.item(target);
+				if (!node) continue;
+				let keyframes = frames;
+				if (drawStroke && node instanceof SVGElement && 'getTotalLength' in node) {
+					const length = (node as SVGGeometryElement).getTotalLength();
+					keyframes = [
+						{ ...frames[0], strokeDasharray: `${length}`, strokeDashoffset: `${length}` },
+						{ ...frames[1], strokeDasharray: `${length}`, strokeDashoffset: '0' }
+					];
+				}
+				running.push(node.animate(keyframes, { duration, delay, easing: 'ease-in-out' }));
+			}
 		}
-		if (animateOnTap) {
-			host.addEventListener('pointerdown', onDown);
+
+		function onPointerEnter(event: Event) {
+			if ((event as PointerEvent).pointerType !== 'touch') play();
 		}
 
+		function onFocus() {
+			if (host.matches(':focus-visible')) play();
+		}
+
+		host.addEventListener('pointerenter', onPointerEnter);
+		host.addEventListener('pointerdown', play);
+		host.addEventListener('focus', onFocus);
+		reducedMotion?.addEventListener('change', stop);
 		return () => {
-			mq?.removeEventListener('change', onChange);
-			host.removeEventListener('pointerenter', onEnter);
-			host.removeEventListener('pointerdown', onDown);
+			host.removeEventListener('pointerenter', onPointerEnter);
+			host.removeEventListener('pointerdown', play);
+			host.removeEventListener('focus', onFocus);
+			reducedMotion?.removeEventListener('change', stop);
+			stop();
 		};
 	});
 </script>
 
-<span
-	bind:this={root}
-	class={className}
-	aria-hidden="true"
-	style="display: inline-flex; line-height: 0;"
->
-	<HugeiconsIcon {icon} {size} {strokeWidth} {color} />
+<span bind:this={root} class={`animated-hugeicon ${className}`} aria-hidden="true">
+	<HugeiconsIcon {icon} {size} {strokeWidth} />
 </span>
+
+<style>
+	.animated-hugeicon {
+		display: inline-flex;
+		line-height: 0;
+	}
+
+	.animated-hugeicon :global(svg),
+	.animated-hugeicon :global(svg > *) {
+		transform-box: fill-box;
+		transform-origin: center;
+	}
+</style>

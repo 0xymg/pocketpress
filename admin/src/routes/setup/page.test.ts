@@ -47,6 +47,7 @@ describe('Setup wizard', () => {
 		auth.user = null;
 		auth.setupStorage = { default_driver: 'local', drivers: ['local'] };
 		auth.setupDatabase = { default_driver: 'sqlite', drivers: ['sqlite'] };
+		vi.stubGlobal('fetch', mockJsonResponse(204, true, null));
 	});
 
 	afterEach(() => {
@@ -97,14 +98,12 @@ describe('Setup wizard', () => {
 	});
 
 	it('blocks submission client-side when required fields are empty', async () => {
-		vi.stubGlobal('fetch', vi.fn());
-
 		render(Page);
 		await openOwnerStep();
 		await fireEvent.click(screen.getByRole('button', { name: 'Create site' }));
 
 		expect(screen.getByText('Site name is required.')).toBeInTheDocument();
-		expect(fetch).not.toHaveBeenCalled();
+		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(gotoMock).not.toHaveBeenCalled();
 	});
 
@@ -120,7 +119,7 @@ describe('Setup wizard', () => {
 						owner_email: 'Must be a valid email address'
 					}
 				}
-			})
+			}).mockResolvedValueOnce({ status: 204 })
 		);
 
 		render(Page);
@@ -155,7 +154,7 @@ describe('Setup wizard', () => {
 					last_login_at: null,
 					created_at: '2024-01-01T00:00:00Z'
 				}
-			})
+			}).mockResolvedValueOnce({ status: 204 }).mockResolvedValueOnce({ status: 204 })
 		);
 
 		render(Page);
@@ -175,7 +174,23 @@ describe('Setup wizard', () => {
 		});
 		expect(auth.initialized).toBe(true);
 		expect(auth.user?.email).toBe('ada@example.com');
-		const [, request] = vi.mocked(fetch).mock.calls[0];
+		const [, request] = vi.mocked(fetch).mock.calls[2];
 		expect(JSON.parse(String(request?.body))).toMatchObject({ database_driver: 'postgresql', storage_driver: 's3' });
+	});
+
+	it('keeps the installer on database selection when the connection fails', async () => {
+		auth.setupDatabase = { default_driver: 'sqlite', drivers: ['sqlite', 'postgresql'] };
+		const fetchMock = mockJsonResponse(400, false, { error: {
+			code: 'validation_failed', details: { database_driver: 'Could not connect.' }
+		} });
+		vi.stubGlobal('fetch', fetchMock);
+		render(Page);
+		await fireEvent.click(screen.getByRole('radio', { name: 'PostgreSQL' }));
+		await advanceStep();
+		expect(fetchMock).toHaveBeenCalledWith('/api/admin/v1/setup/database/test', expect.objectContaining({
+			method: 'POST', body: JSON.stringify({ database_driver: 'postgresql' })
+		}));
+		expect(await screen.findByText('Could not connect.')).toBeInTheDocument();
+		expect(screen.queryByLabelText('Media storage')).not.toBeInTheDocument();
 	});
 });

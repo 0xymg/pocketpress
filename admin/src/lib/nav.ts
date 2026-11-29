@@ -15,6 +15,7 @@ export type NavKey =
 	| 'users'
 	| 'settings'
 	| 'general'
+	| 'backups'
 	| 'api'
 	| 'webhooks'
 	| 'custom-fields'
@@ -57,6 +58,7 @@ export const NAV_ITEMS: NavItem[] = [
 		key: 'settings', href: '/settings/general', label: 'Settings', ownerOnly: true,
 		children: [
 			{ key: 'general', href: '/settings/general', label: 'General' },
+			{ key: 'backups', href: '/settings/backups', label: 'Backups' },
 			{ key: 'api-keys', href: '/settings/api-keys', label: 'API keys' },
 			{ key: 'api', href: '/settings/api', label: 'API & Preview' },
 			{ key: 'webhooks', href: '/settings/webhooks', label: 'Webhooks' },

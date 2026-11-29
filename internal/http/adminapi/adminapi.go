@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/pocketpress/pocketpress/internal/apikey"
@@ -54,6 +55,9 @@ type Handler struct {
 	forms            *forms.Service
 	svc              *auth.Service
 	setupDatabase    auth.DatabaseSetup
+	backupDataDir    string
+	backupVersion    string
+	backupInProgress sync.Mutex
 	content          *content.Service
 	media            *media.Service
 	webhook          *webhook.Service
@@ -83,12 +87,17 @@ func (h *Handler) SetSetupDatabase(setup auth.DatabaseSetup) {
 	h.setupDatabase = setup
 }
 
+func (h *Handler) SetBackupDirectory(dataDir, version string) {
+	h.backupDataDir, h.backupVersion = dataDir, version
+}
+
 // Register wires every admin API route onto mux. Public routes
 // (setup/status, setup, login, logout) are registered directly; the
 // current-user route is wrapped in RequireUser; the user-management routes
 // are wrapped in RequireUser + RequireOwner.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/v1/setup/status", h.setupStatus)
+	mux.HandleFunc("POST /api/admin/v1/setup/database/test", h.testSetupConnection)
 	mux.HandleFunc("POST /api/admin/v1/setup", h.setup)
 	mux.HandleFunc("POST /api/admin/v1/auth/login", h.login)
 	mux.HandleFunc("POST /api/admin/v1/auth/logout", h.logout)
@@ -100,6 +109,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	owner := func(next http.HandlerFunc) http.Handler {
 		return requireUser(middleware.RequireOwner()(next))
 	}
+	mux.Handle("GET /api/admin/v1/backups", owner(h.listBackups))
+	mux.Handle("POST /api/admin/v1/backups", owner(h.createBackup))
+	mux.Handle("GET /api/admin/v1/backups/{name}", owner(h.downloadBackup))
 	h.registerInvitations(mux, owner)
 	mux.Handle("GET /api/admin/v1/users", owner(h.listUsers))
 	mux.Handle("POST /api/admin/v1/users", owner(h.createUser))

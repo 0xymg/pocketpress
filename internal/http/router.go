@@ -167,6 +167,7 @@ func Build(cfg Config) *Server {
 	admin.SetAPIKeys(keyService)
 	admin.SetFormCaptcha(cfg.FormCaptcha)
 	admin.SetSetupDatabase(cfg.SetupDatabase)
+	admin.SetBackupDirectory(cfg.DataDir, cfg.Version)
 	admin.SetInvitationDelivery(cfg.PublicURL, cfg.InvitationMailer)
 	admin.Register(mux)
 

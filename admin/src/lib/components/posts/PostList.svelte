@@ -1,20 +1,27 @@
 <script lang="ts">
-	import { DropdownMenu } from 'bits-ui';
+	import { goto } from '$app/navigation';
+	import { Dialog, DropdownMenu } from 'bits-ui';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import Icon from '$lib/components/ui/icon/Icon.svelte';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
 	import { Popup, popupItemClass } from '$lib/components/ui/popup/index.js';
 	import PostStatusBadge from '$lib/components/posts/PostStatusBadge.svelte';
 	import {
 		ApiError,
+		createPostFromTemplate,
+		createTemplate,
 		deletePost,
 		duplicatePost,
 		listCategories,
 		listPosts,
+		listTemplates,
 		type Category,
 		type PostKind,
 		type PostListMeta,
 		type PostStatus,
-		type PostSummary
+		type PostSummary,
+		type PostTemplate
 	} from '$lib/api';
 
 	let { kind = 'post' }: { kind?: PostKind } = $props();
@@ -65,6 +72,18 @@
 	let rowBusy = $state<Record<string, boolean>>({});
 	let rowError = $state<Record<string, string>>({});
 	let confirmDeleteId = $state<string | null>(null);
+	let templates = $state<PostTemplate[]>([]);
+	let loadingTemplates = $state(false);
+	let templateListError = $state('');
+	let creatingFromTemplate = $state(false);
+	let templateActionError = $state('');
+	let templateNotice = $state('');
+	let templateSource = $state<PostSummary | null>(null);
+	let templateName = $state('');
+	let savingTemplate = $state(false);
+	let saveTemplateError = $state('');
+	let saveTemplateTrigger: HTMLElement | null = null;
+	const templateNameId = $props.id();
 
 	// --- selection (bulk delete) ---
 	let selectedIds = $state<Set<string>>(new Set());
@@ -197,6 +216,65 @@
 		return err instanceof Error ? err.message : 'Something went wrong.';
 	}
 
+	async function loadTemplates() {
+		if (loadingTemplates) return;
+		loadingTemplates = true;
+		templateListError = '';
+		try {
+			({ templates } = await listTemplates());
+		} catch (err) {
+			templateListError = describeError(err);
+		} finally {
+			loadingTemplates = false;
+		}
+	}
+
+	async function useTemplate(template: PostTemplate) {
+		if (creatingFromTemplate) return;
+		creatingFromTemplate = true;
+		templateActionError = '';
+		templateNotice = '';
+		try {
+			const { post } = await createPostFromTemplate(template.id);
+			await goto(`/posts/${post.id}`);
+		} catch (err) {
+			templateActionError = describeError(err);
+		} finally {
+			creatingFromTemplate = false;
+		}
+	}
+
+	function openSaveTemplate(post: PostSummary, trigger: HTMLElement) {
+		templateSource = post;
+		templateName = `${[...(post.title.trim() || 'Untitled')].slice(0, 91).join('')} template`;
+		saveTemplateTrigger = trigger;
+		saveTemplateError = '';
+		templateNotice = '';
+	}
+
+	async function savePostAsTemplate(event: SubmitEvent) {
+		event.preventDefault();
+		if (!templateSource || savingTemplate) return;
+		const name = templateName.trim();
+		if (!name) {
+			saveTemplateError = 'Template name is required.';
+			return;
+		}
+		savingTemplate = true;
+		saveTemplateError = '';
+		try {
+			const { template } = await createTemplate({ name, from_post: templateSource.id });
+			templateNotice = `Saved “${template.name}” as a template.`;
+			templateSource = null;
+		} catch (err) {
+			saveTemplateError = err instanceof ApiError
+				? (err.details?.name ?? err.message)
+				: describeError(err);
+		} finally {
+			savingTemplate = false;
+		}
+	}
+
 	function toggleSelect(id: string) {
 		const next = new Set(selectedIds);
 		if (next.has(id)) next.delete(id);
@@ -290,8 +368,41 @@
 
 <header class="mb-5 flex flex-wrap items-center justify-between gap-3 compact:mb-3">
 	<h1 class="pp-page-title">{collection}</h1>
-	<div class="flex items-center gap-2">
+	<div class="flex flex-wrap items-center gap-2">
 		{#if !isPage}
+			<DropdownMenu.Root onOpenChange={(open) => { if (open) void loadTemplates(); }}>
+				<DropdownMenu.Trigger>
+					{#snippet child({ props })}
+						<Button {...props} variant="outline" size="sm" disabled={creatingFromTemplate}>
+							<Icon name="layout" />
+							{creatingFromTemplate ? 'Creating draft…' : 'New from template'}
+						</Button>
+					{/snippet}
+				</DropdownMenu.Trigger>
+				<DropdownMenu.Portal>
+					<DropdownMenu.Content align="end" sideOffset={6} class="z-50 max-h-64 min-w-52 overflow-auto rounded-md border border-border bg-popover p-1 shadow-md">
+						{#if loadingTemplates}
+							<p role="status" class="px-2.5 py-2 text-xs text-muted-foreground">Loading templates…</p>
+						{:else if templateListError}
+							<p role="alert" class="max-w-64 px-2.5 py-2 text-xs text-destructive">{templateListError}</p>
+							<DropdownMenu.Item onSelect={(event) => { event.preventDefault(); void loadTemplates(); }} class={popupItemClass}>Try again</DropdownMenu.Item>
+						{:else}
+							{#each templates as template (template.id)}
+								<DropdownMenu.Item onSelect={() => void useTemplate(template)} class={`${popupItemClass} outline-none data-[highlighted]:bg-accent`}>
+									{template.name}
+								</DropdownMenu.Item>
+							{:else}
+								<p class="px-2.5 py-2 text-xs text-muted-foreground">No templates yet.</p>
+							{/each}
+							<DropdownMenu.Item>
+								{#snippet child({ props })}
+									<a {...props} href="/templates" class={`${popupItemClass} outline-none data-[highlighted]:bg-accent`}>Manage templates</a>
+								{/snippet}
+							</DropdownMenu.Item>
+						{/if}
+					</DropdownMenu.Content>
+				</DropdownMenu.Portal>
+			</DropdownMenu.Root>
 			<DropdownMenu.Root>
 				<DropdownMenu.Trigger>
 					{#snippet child({ props })}
@@ -328,6 +439,38 @@
 		</Button>
 	</div>
 </header>
+{#if templateActionError}
+	<p role="alert" class="mb-3 text-sm text-destructive">{templateActionError}</p>
+{/if}
+{#if templateNotice}
+	<p role="status" class="mb-3 text-sm text-muted-foreground">{templateNotice}</p>
+{/if}
+<Dialog.Root open={templateSource !== null} onOpenChange={(open) => { if (!open && !savingTemplate) templateSource = null; }}>
+	<Dialog.Portal>
+		<Dialog.Overlay class="fixed inset-0 z-50 bg-[var(--theme-overlay)]" />
+		<Dialog.Content
+			class="fixed top-1/2 left-1/2 z-60 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-border bg-card p-5 shadow-lg"
+			onCloseAutoFocus={(event) => {
+				event.preventDefault();
+				saveTemplateTrigger?.focus();
+			}}
+		>
+			<Dialog.Title class="text-base font-semibold">Save as template</Dialog.Title>
+			<Dialog.Description class="mt-1 text-sm text-muted-foreground">{templateSource?.title}</Dialog.Description>
+			<form class="mt-4 space-y-4" onsubmit={savePostAsTemplate}>
+				<div class="space-y-1.5">
+					<Label for={templateNameId}>Template name</Label>
+					<Input id={templateNameId} bind:value={templateName} required disabled={savingTemplate} aria-invalid={!!saveTemplateError} />
+					{#if saveTemplateError}<p role="alert" class="text-xs text-destructive">{saveTemplateError}</p>{/if}
+				</div>
+				<div class="flex justify-end gap-2">
+					<Button type="button" variant="outline" size="sm" disabled={savingTemplate} onclick={() => (templateSource = null)}>Cancel</Button>
+					<Button type="submit" variant="primary" size="sm" disabled={savingTemplate}>{savingTemplate ? 'Saving…' : 'Save template'}</Button>
+				</div>
+			</form>
+		</Dialog.Content>
+	</Dialog.Portal>
+</Dialog.Root>
 {#if selectedIds.size > 0}
 	<div class="mb-3 flex items-center gap-2 rounded-md border border-stone-200 bg-card px-3 py-2 text-xs text-stone-600">
 		<span>{selectedIds.size} selected</span>
@@ -535,6 +678,18 @@
 									>
 										<Icon name="copy" class="size-3.5" />
 									</Button>
+									{#if !isPage}
+										<Button
+											variant="ghost"
+											size="icon"
+											title="Save as template"
+											aria-label="Save as template"
+											disabled={rowBusy[post.id]}
+											onclick={(event) => openSaveTemplate(post, event.currentTarget)}
+										>
+											<Icon name="layout" class="size-3.5" />
+										</Button>
+									{/if}
 									{#if confirmDeleteId === post.id}
 										<Button
 											variant="destructive"

@@ -55,6 +55,48 @@ func (h *Handler) setupDatabaseOptions() auth.DatabaseOptions {
 	return auth.DatabaseOptions{DefaultDriver: engine, Drivers: []string{engine}}
 }
 
+func (h *Handler) testSetupConnection(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		Driver  string `json:"database_driver"`
+		Address string `json:"database_connection"`
+		Token   string `json:"database_setup_token"`
+	}
+	if !h.decode(w, r, &req) {
+		return
+	}
+	initialized, err := h.svc.IsInitialized(r.Context())
+	if err != nil {
+		h.serverError(w, err)
+		return
+	}
+	if initialized {
+		middleware.WriteError(w, http.StatusForbidden, "already_initialized", "PocketPress has already been set up.")
+		return
+	}
+	if !slices.Contains(h.setupDatabaseOptions().Drivers, req.Driver) {
+		h.validationError(w, map[string]string{"database_driver": "Select an available database."})
+		return
+	}
+	if h.setupDatabase != nil {
+		err = h.setupDatabase.TestConnection(r.Context(), auth.SetupConnection{Driver: req.Driver, Address: req.Address, Token: req.Token})
+	} else {
+		err = h.db.PingContext(r.Context())
+	}
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, auth.ErrAlreadyInitialized):
+		middleware.WriteError(w, http.StatusForbidden, "already_initialized", "PocketPress has already been set up.")
+	default:
+		if field, ok := errors.AsType[*auth.SetupDatabaseError](err); ok {
+			h.validationError(w, map[string]string{field.Field: field.Message})
+			return
+		}
+		h.serverError(w, err)
+	}
+}
+
 // setup (POST /setup, public) performs first-run setup and signs the new
 // owner in. Once PocketPress is initialized it responds 403
 // "already_initialized".

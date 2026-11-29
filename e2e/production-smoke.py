@@ -4,6 +4,7 @@ import argparse
 import base64
 import http.client
 import http.cookiejar
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -95,7 +97,6 @@ class Deployment:
         env_file.touch()
         self.compose = ["docker", "compose", "--project-name", project, "--env-file", str(env_file),
                         "-f", str(ROOT / "docker-compose.yml"), "-f", str(override)]
-        self.archive = (self.env["PP_DATA_DIR"] if binary else "/app/data") + "/smoke.zip"
 
     def run(self, *args, **kwargs):
         command = [self.binary] if self.binary else self.compose + ["run", "--rm", "--no-deps", "-T", "pocketpress"]
@@ -189,11 +190,15 @@ def verify(deployment, base, context, upstream):
     credentials = {"email": "owner@example.test", "password": secrets.token_urlsafe(24)}
     initialized, _ = request(admin + "/setup/status")
     assert not initialized["initialized"]
+    request(admin + "/backups", status=401)
+    request(admin + "/setup/database/test", body={"database_driver": "sqlite"}, status=204)
+    assert not request(admin + "/setup/status")[0]["initialized"]
     request(admin + "/setup", body={
         "owner_name": "Test Owner", "owner_email": credentials["email"],
         "password": credentials["password"], "site_name": "Smoke Blog",
         "site_url": "https://website.example", "timezone": "UTC",
     }, status=201)
+    request(admin + "/setup/database/test", body={"database_driver": "sqlite"}, status=403)
     request(admin + "/auth/logout", body=b"", status=204)
     _, headers = request(admin + "/auth/login", body=credentials)
     cookie = SimpleCookie(headers["Set-Cookie"])["pp_session"]
@@ -232,11 +237,22 @@ def verify(deployment, base, context, upstream):
     request("/api/v1/posts/smoke")
     image, _ = request(media["url"])
     assert image == PNG
-    deployment.run("backup", "create", "--out", deployment.archive, check=True)
+    created, _ = request(admin + "/backups", body={}, status=201)
+    listed, _ = request(admin + "/backups")
+    assert listed["can_create"] and created["name"] in [entry["name"] for entry in listed["archives"]]
+    archive, headers = request(admin + "/backups/" + created["name"])
+    assert headers.get_content_type() == "application/zip"
+    assert headers.get("Content-Disposition", "").startswith("attachment;")
+    assert headers.get("Cache-Control") == "no-store" and len(archive) == created["size"]
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        assert {"manifest.json", "pocketpress.db"} <= set(package.namelist())
+        assert any(package.read(name) == PNG for name in package.namelist() if name.startswith("uploads/"))
     extra, _ = request(admin + "/posts", body={"title": "After backup"}, status=201)
 
     deployment.stop()
-    deployment.run("backup", "restore", deployment.archive, "--force", check=True)
+    data_dir = deployment.env["PP_DATA_DIR"] if deployment.binary else "/app/data"
+    archive_path = f"{data_dir}/backups/{created['name']}"
+    deployment.run("backup", "restore", archive_path, "--force", check=True)
     deployment.start()
     ready()
     request(admin + "/auth/me")
@@ -249,7 +265,7 @@ def verify(deployment, base, context, upstream):
     _, throttled = request(admin + "/auth/login", body=credentials, status=429)
     assert int(throttled["Retry-After"]) > 0
     print("Production smoke passed: HTTPS auth, CORS, request limits, webhook restrictions, "
-          "draft visibility, login throttling, persistence and backup restore.")
+          "draft visibility, database setup, ZIP download, login throttling, persistence and backup restore.")
 
 
 def main():

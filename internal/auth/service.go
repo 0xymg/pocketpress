@@ -77,6 +77,7 @@ func (s *Service) IsInitialized(ctx context.Context) (bool, error) {
 // DatabaseSetup connects the installer to an operator-configured database.
 type DatabaseSetup interface {
 	Options() DatabaseOptions
+	TestConnection(context.Context, SetupConnection) error
 	Initialize(context.Context, SetupConnection, SetupInput) (store.User, string, error)
 }
 

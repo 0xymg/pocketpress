@@ -7,9 +7,16 @@
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { auth } from '$lib/auth.svelte';
 
-	let { pathname, children }: { pathname: string; children: Snippet } = $props();
+	let {
+		pathname,
+		pagePending = false,
+		children
+	}: { pathname: string; pagePending?: boolean; children: Snippet } = $props();
 
 	let drawerOpen = $state(false);
+	let showProgress = $state(false);
+	let pageContent = $state<HTMLDivElement>();
+	let previousPath: string | undefined;
 	let navigationButton: HTMLButtonElement;
 	let drawer: HTMLElement;
 	const createLinks = {
@@ -19,6 +26,29 @@
 	};
 	const section = $derived(pathname.split('/')[1]);
 	const createLink = $derived(createLinks[section === 'forms' || section === 'pages' ? section : 'posts']);
+
+	$effect(() => {
+		if (!pagePending) {
+			showProgress = false;
+			return;
+		}
+		const timer = setTimeout(() => (showProgress = true), 120);
+		return () => clearTimeout(timer);
+	});
+
+	$effect(() => {
+		const path = pathname;
+		const element = pageContent;
+		if (!element) return;
+		const enteredPage = previousPath !== undefined && previousPath !== path;
+		previousPath = path;
+		if (!enteredPage || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+		const animation = element.animate?.(
+			[{ opacity: 0.72 }, { opacity: 1 }],
+			{ duration: 160, easing: 'ease-out' }
+		);
+		return () => animation?.cancel();
+	});
 
 	function closeDrawer(restoreFocus = false) {
 		drawerOpen = false;
@@ -69,6 +99,10 @@
 				<AccountMenu user={auth.user} />
 			{/if}
 		</div>
+		{#if showProgress}
+			<div class="route-progress pointer-events-none absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-primary/15"
+				role="progressbar" aria-label="Loading page"></div>
+		{/if}
 	</header>
 
 	<div class="flex items-start">
@@ -76,8 +110,8 @@
 			<Sidebar {pathname} />
 		</aside>
 
-		<main class="min-h-[calc(100dvh-var(--app-header-height))] min-w-0 flex-1 bg-workspace px-4 pt-6 pb-12 sm:px-6 md:mr-[var(--workspace-inset)] md:mb-[var(--workspace-inset)] md:min-h-[calc(100dvh-var(--app-header-height)-var(--workspace-inset))] md:rounded-lg md:border md:border-border xl:px-9 xl:pt-8 compact:pt-4 compact:pb-8 compact:sm:px-5 compact:xl:px-7 compact:xl:pt-5">
-			{@render children()}
+		<main aria-busy={pagePending} class="min-h-[calc(100dvh-var(--app-header-height))] min-w-0 flex-1 bg-workspace px-4 pt-6 pb-12 sm:px-6 md:mr-[var(--workspace-inset)] md:mb-[var(--workspace-inset)] md:min-h-[calc(100dvh-var(--app-header-height)-var(--workspace-inset))] md:rounded-lg md:border md:border-border xl:px-9 xl:pt-8 compact:pt-4 compact:pb-8 compact:sm:px-5 compact:xl:px-7 compact:xl:pt-5">
+			<div bind:this={pageContent}>{@render children()}</div>
 		</main>
 	</div>
 
@@ -88,3 +122,23 @@
 		{#if drawerOpen}<Sidebar {pathname} onNavigate={() => closeDrawer()} />{/if}
 	</aside>
 </div>
+
+<style>
+	.route-progress::before {
+		content: '';
+		display: block;
+		width: 36%;
+		height: 100%;
+		background: var(--primary);
+		animation: route-loading 850ms ease-in-out infinite;
+	}
+
+	@keyframes route-loading {
+		from { transform: translateX(-100%); }
+		to { transform: translateX(280%); }
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.route-progress::before { animation: none; }
+	}
+</style>

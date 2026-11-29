@@ -41,6 +41,7 @@ async function openPreference(label: string) {
 
 describe('AppShell', () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		auth.user = null;
 		localStorage.removeItem('pp:admin:theme');
 		localStorage.removeItem('pp:admin:density');
@@ -105,6 +106,41 @@ describe('AppShell', () => {
 
 		expect(screen.getByTestId('page-content')).toBeInTheDocument();
 		expect(document.documentElement).toHaveAttribute('data-admin-mode', 'dark');
+	});
+
+	it('shows loading only when a page transition takes longer', async () => {
+		vi.useFakeTimers();
+		const { rerender } = render(AppShell, { pathname: '/', children: content });
+
+		await rerender({ pagePending: true });
+		expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'true');
+		await vi.advanceTimersByTimeAsync(80);
+		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+		await rerender({ pagePending: false });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+
+		await rerender({ pagePending: true });
+		await vi.advanceTimersByTimeAsync(120);
+		expect(screen.getByRole('progressbar', { name: 'Loading page' })).toBeInTheDocument();
+		await rerender({ pathname: '/posts', pagePending: false });
+		expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false');
+		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+	});
+
+	it('animates the page content on navigation without remounting it or the toolbar', async () => {
+		const { rerender } = render(AppShell, { pathname: '/', children: content });
+		const toolbar = screen.getByRole('banner');
+		const page = screen.getByTestId('page-content');
+		const animate = vi.fn(() => ({ cancel: vi.fn() }));
+		Object.defineProperty(page.parentElement, 'animate', { value: animate });
+
+		await rerender({ pagePending: true });
+		expect(animate).not.toHaveBeenCalled();
+		await rerender({ pathname: '/posts', pagePending: false });
+		expect(animate).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole('banner')).toBe(toolbar);
+		expect(screen.getByTestId('page-content')).toBe(page);
 	});
 
 	it('provides quick create and logout in the admin toolbar', async () => {

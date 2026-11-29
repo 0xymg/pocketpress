@@ -205,7 +205,7 @@ func LoginRateLimit(limiter *RateLimiter, trusted []*net.IPNet) func(http.Handle
 
 			key := ClientIP(r, trusted)
 			// Invitations cannot consume or reset login attempts for the same IP.
-			if strings.HasPrefix(r.URL.Path, "/api/admin/v1/invitations/") {
+			if strings.HasPrefix(r.URL.Path, "/api/admin/v1/invitations/") || r.URL.Path == "/api/admin/v1/setup/database/test" {
 				key = r.URL.Path + ":" + key
 			}
 			if !limiter.AllowRequest(w, key) {
@@ -239,7 +239,7 @@ func isRateLimitedAuthPath(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/admin/v1/auth/login", "/api/admin/v1/setup", "/api/admin/v1/invitations/lookup", "/api/admin/v1/invitations/accept":
+	case "/api/admin/v1/auth/login", "/api/admin/v1/setup", "/api/admin/v1/setup/database/test", "/api/admin/v1/invitations/lookup", "/api/admin/v1/invitations/accept":
 		return true
 	default:
 		return false

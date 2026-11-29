@@ -1,3 +1,5 @@
+<img src="admin/src/lib/assets/pocketpress-rounded.svg" alt="" width="64" height="64">
+
 # PocketPress
 
 **You built the product. Don't build the blog backend too.**
@@ -81,7 +83,9 @@ and [Caddy reverse proxy headers](https://caddyserver.com/docs/caddyfile/directi
 
 ### Single binary
 
-Build:
+Download the Linux archive for your architecture and its `SHA256SUMS` file
+from [GitHub Releases](https://github.com/0xymg/pocketpress/releases).
+Verify the archive before extracting it. To build from source:
 
 ```bash
 make build
@@ -122,7 +126,9 @@ All configuration is via environment variables (prefix `PP_`). CLI flags take pr
 | `PP_TRUSTED_PROXIES` | (empty) | Reverse proxy IPs to trust for X-Forwarded-For (comma-separated) |
 
 First-run setup has three steps. Choose a database, choose media storage,
-then enter the site details and create the owner account.
+then enter the site details and create the owner account. Continuing from
+the database step tests the connection from PocketPress before creating any
+tables on an external database.
 
 SQLite works by default. Before starting a fresh installation, set
 `PP_POSTGRES_URL` for PostgreSQL 16 or newer, or `PP_MYSQL_DSN` for MySQL 8.4. Use an empty
@@ -135,8 +141,9 @@ PP_POSTGRES_URL=postgresql://user:password@db.example.com:5432/pocketpress?sslmo
 PP_MYSQL_DSN=user:password@tcp(db.example.com:3306)/pocketpress?tls=true
 ```
 
-With `PP_SETUP_TOKEN` and `PP_ENCRYPTION_KEY` set, the installer can enter
-the connection string and setup token in the first step. Setup encrypts
+With `PP_SETUP_TOKEN` and `PP_ENCRYPTION_KEY` set in the deployment platform,
+the installer can enter the remote database connection string and setup
+token from the browser. Setup encrypts
 connections entered through the wizard before saving them in the data directory.
 Connections configured through the server environment stay there.
 Existing SQLite installations
@@ -392,6 +399,11 @@ schedule** to grant publishing, scheduling, and edits outside drafts. See the
 [Agent API and MCP setup guide](docs/agent-api.md).
 
 ## Backups
+
+Open **Settings → Backups** as an owner to create and download a ZIP backup
+from the browser. The list includes automatic archives from the data volume.
+Store downloaded archives in a protected location outside the CMS server.
+For PostgreSQL and MySQL, use your database provider’s backup tools.
 
 ```bash
 pocketpress backup create

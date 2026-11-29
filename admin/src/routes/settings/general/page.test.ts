@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import defaultLogo from '$lib/assets/pocketpress-rounded.svg';
 import { auth } from '$lib/auth.svelte';
 import Page from './+page.svelte';
 import ApiPage from '../api/+page.svelte';
@@ -87,6 +88,7 @@ describe('General settings page', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Restore default logo' }));
 		expect(await screen.findByText('Default logo restored.')).toBeInTheDocument();
 		expect(auth.branding.logo).toBeNull();
+		expect(screen.getByAltText('')).toHaveAttribute('src', defaultLogo);
 		const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT');
 		expect(writes.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
 			{ logo_id: logo.id },

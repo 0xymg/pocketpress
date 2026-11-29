@@ -142,6 +142,7 @@ func newServeCmd() *cobra.Command {
 					SecureCookies:     cfg.IsProduction(),
 					MediaDriver:       mediaDriver,
 					SetupMediaDrivers: setupDrivers,
+					DataDir:           cfg.DataDir,
 					MaxUploadMB:       cfg.MaxUploadMB,
 					CORSOrigins:       cfg.CORSOrigins,
 					AppSecret:         appSecret,

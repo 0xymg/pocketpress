@@ -101,10 +101,25 @@ func TestNetworkDatabaseSetup(t *testing.T) {
 				if cfg.SetupToken != "" {
 					setup["database_connection"] = address
 					setup["database_setup_token"] = "invalid"
+					do("POST", admin+"/setup/database/test", setup, 400)
 					do("POST", admin+"/setup", setup, 400)
 					setup["database_setup_token"] = cfg.SetupToken
 				}
+				connection := map[string]any{"database_driver": target.driver}
+				if cfg.SetupToken != "" {
+					connection["database_connection"] = address
+					connection["database_setup_token"] = cfg.SetupToken
+				}
+				resp := env.do(t, "POST", admin+"/setup/database/test", connection)
+				if resp.StatusCode != http.StatusNoContent {
+					t.Errorf("connection test HTTP status = %d, want 204", resp.StatusCode)
+				}
+				resp.Body.Close()
+				if _, err := os.Stat(filepath.Join(cfg.DataDir, "database-driver")); !os.IsNotExist(err) {
+					t.Fatal("connection test persisted the database selection")
+				}
 				do("POST", admin+"/setup", setup, 201)
+				do("POST", admin+"/setup/database/test", connection, 403)
 				selection, err := os.ReadFile(filepath.Join(cfg.DataDir, "database-driver"))
 				if err != nil || strings.Contains(string(selection), address) {
 					t.Fatal("database selection was missing or contained the original connection string")

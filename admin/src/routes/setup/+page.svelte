@@ -11,9 +11,10 @@
 	import { Label } from '$lib/components/ui/label/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import Icon from '$lib/components/ui/icon/Icon.svelte';
+	import AdminLogo from '$lib/components/nav/AdminLogo.svelte';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/auth.svelte';
-	import { ApiError } from '$lib/api';
+	import { ApiError, testSetupDatabase } from '$lib/api';
 	import { buildTimezoneOptions, detectTimezone } from '$lib/timezones';
 
 	const timezoneOptions = buildTimezoneOptions();
@@ -42,6 +43,13 @@
 	let submitting = $state(false);
 	let formError = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	const databasePayload = $derived({
+		database_driver: databaseDriver,
+		...(needsConnection ? {
+			database_connection: databaseConnections[databaseDriver],
+			database_setup_token: databaseSetupToken
+		} : {})
+	});
 
 	function validate(): boolean {
 		const errors: Record<string, string> = {};
@@ -57,6 +65,7 @@
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
+		if (submitting) return;
 		formError = '';
 
 		if (step < steps.length - 1) {
@@ -65,6 +74,18 @@
 				if (!databaseConnections[databaseDriver]?.trim()) fieldErrors.database_connection = 'Enter a database connection string.';
 				if (!databaseSetupToken) fieldErrors.database_setup_token = 'Enter the setup token.';
 				if (Object.keys(fieldErrors).length > 0) return;
+			}
+			if (step === 0) {
+				submitting = true;
+				try {
+					await testSetupDatabase(databasePayload);
+				} catch (err) {
+					if (err instanceof ApiError && err.details) fieldErrors = err.details;
+					else formError = err instanceof Error ? err.message : 'Unable to test the database connection.';
+					return;
+				} finally {
+					submitting = false;
+				}
 			}
 			step++;
 			return;
@@ -80,11 +101,7 @@
 				owner_email: ownerEmail,
 				password,
 				timezone,
-				database_driver: databaseDriver,
-				...(needsConnection ? {
-					database_connection: databaseConnections[databaseDriver],
-					database_setup_token: databaseSetupToken
-				} : {}),
+				...databasePayload,
 				storage_driver: storageDriver
 			});
 			// Plan section 9: after first-run setup, drop the owner straight into
@@ -110,6 +127,7 @@
 <div class="flex min-h-screen items-center justify-center bg-stone-50 px-4 py-10">
 	<Card.Root class="w-full max-w-lg">
 		<Card.Header>
+			<AdminLogo class="mb-2 h-10 self-start" />
 			<h1 class="text-2xl font-semibold text-stone-900">Set up PocketPress</h1>
 			<Card.Description>Create your site and owner account to get started.</Card.Description>
 		</Card.Header>
@@ -135,7 +153,7 @@
 										class="peer sr-only"
 										value={option.value}
 										bind:group={databaseDriver}
-										disabled={!auth.setupDatabase.drivers.includes(option.value)}
+										disabled={submitting || !auth.setupDatabase.drivers.includes(option.value)}
 										aria-labelledby={`setup-db-${option.value}-name`}
 										aria-describedby={`setup-db-${option.value}-description`}
 									/>
@@ -153,7 +171,7 @@
 							{/each}
 						</div>
 						{#if auth.setupDatabase.drivers.length === 1 && auth.setupDatabase.default_driver === 'sqlite'}
-							<p class="text-xs text-muted-foreground">Set PP_POSTGRES_URL or PP_MYSQL_DSN on the server to connect an external database.</p>
+							<p class="text-xs text-muted-foreground">Enable a setup token in your deployment to enter a remote database connection here.</p>
 						{/if}
 						{#if fieldErrors.database_driver}
 							<p id="setup-database-error" class="text-xs text-destructive">{fieldErrors.database_driver}</p>
@@ -165,6 +183,7 @@
 							<Input
 								id="database-connection"
 								type="password"
+								disabled={submitting}
 								autocomplete="off"
 								bind:value={databaseConnections[databaseDriver]}
 								placeholder={databaseDriver === 'postgresql' ? 'postgresql://user:password@host/db' : 'user:password@tcp(host:3306)/db'}
@@ -174,11 +193,12 @@
 						</div>
 						<div class="space-y-1.5">
 							<Label for="database-setup-token">Setup token</Label>
-							<Input id="database-setup-token" type="password" autocomplete="off" bind:value={databaseSetupToken} aria-invalid={!!fieldErrors.database_setup_token} />
+							<Input id="database-setup-token" type="password" autocomplete="off" bind:value={databaseSetupToken} aria-invalid={!!fieldErrors.database_setup_token} disabled={submitting} />
 							{#if fieldErrors.database_setup_token}<p class="text-xs text-destructive">{fieldErrors.database_setup_token}</p>{/if}
 						</div>
 					{/if}
 				{:else if step === 1}
+					<p class="text-xs text-muted-foreground" role="status">{databaseOptions.find((option) => option.value === databaseDriver)?.label} connection verified.</p>
 					<div class="space-y-1.5">
 						<Label for="storage-driver">Media storage</Label>
 						<select
@@ -297,7 +317,7 @@
 						<Button type="button" variant="outline" disabled={submitting} onclick={() => { step--; formError = ''; }}>Back</Button>
 					{/if}
 					<Button type="submit" variant="primary" disabled={submitting}>
-						{step < steps.length - 1 ? 'Continue' : submitting ? 'Setting up…' : 'Create site'}
+						{step < steps.length - 1 ? (submitting ? 'Testing connection…' : 'Continue') : submitting ? 'Setting up…' : 'Create site'}
 					</Button>
 				</div>
 			</form>
