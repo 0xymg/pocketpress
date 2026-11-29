@@ -1,8 +1,10 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -48,7 +50,13 @@ func TestNetworkDatabaseSetup(t *testing.T) {
 			}
 			cfg.HTTPAddr = ln.Addr().String()
 			ln.Close()
-			logger := discardLogger()
+			var logs bytes.Buffer
+			t.Cleanup(func() {
+				if t.Failed() {
+					t.Log(logs.String())
+				}
+			})
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 			build := func(db *sql.DB, setup auth.DatabaseSetup) app.Components {
 				srv := Build(Config{DB: db, SetupDatabase: setup, Logger: logger, MediaDriver: local, AppSecret: testAppSecret})
 				return app.Components{Handler: srv.Handler, Content: srv.Content, Worker: srv.Worker}

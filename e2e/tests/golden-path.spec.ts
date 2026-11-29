@@ -244,7 +244,7 @@ test('golden path: setup → CRUD → publish → public API → webhook → edi
     await page.waitForURL(/\/posts$/);
     await page.getByRole('link', { name: 'Media' }).click();
     await page.waitForURL(/\/media$/);
-    expect(await page.locator('button:has(img)').count()).toBeGreaterThanOrEqual(1);
+    await expect(page.getByRole('region', { name: 'Media files' }).getByRole('button', { name: /e2e-cover\.png/ })).toBeVisible();
     await expect(page.getByText('No media yet', { exact: false })).toHaveCount(0);
 
     // Sanity: dashboard now shows one draft, listed as recently edited.

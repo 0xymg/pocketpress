@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS post_templates (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE INDEX idx_post_templates_name ON post_templates (name);
-CREATE INDEX idx_post_templates_updated_at ON post_templates (updated_at);
+CREATE INDEX idx_post_templates_updated_at ON post_templates (updated_at(40));
 
 CREATE TABLE IF NOT EXISTS post_template_categories (
     template_id  VARCHAR(36) NOT NULL REFERENCES post_templates (id) ON DELETE CASCADE,
