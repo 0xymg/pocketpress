@@ -227,7 +227,7 @@ CREATE TABLE IF NOT EXISTS working_drafts (
     base_hash BINARY(32) NOT NULL,
     editor_id VARCHAR(36) NOT NULL,
     updated_at VARCHAR(40) NOT NULL,
-    scheduled_for LONGTEXT,
+    scheduled_for VARCHAR(40),
     KEY idx_working_drafts_schedule (scheduled_for),
     FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
     FOREIGN KEY (editor_id) REFERENCES users(id) ON DELETE RESTRICT
