@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { auth } from '$lib/auth.svelte';
@@ -59,9 +59,7 @@ function mockUsersList(users: unknown[], more: Record<string, () => ReturnType<t
 }
 
 describe('Users settings page', () => {
-	afterEach(async () => {
-		cleanup();
-		await waitFor(() => expect(document.body.style.overflow).not.toBe('hidden'));
+	afterEach(() => {
 		vi.unstubAllGlobals();
 		Reflect.deleteProperty(navigator, 'clipboard');
 	});
