@@ -144,10 +144,12 @@ func PruneRevisions(ctx context.Context, db DBTX, postID string, keep int) (int6
 		DELETE FROM post_revisions
 		WHERE post_id = ?
 		  AND id NOT IN (
-			SELECT id FROM post_revisions
-			WHERE post_id = ?
-			ORDER BY created_at DESC, id DESC
-			LIMIT ?
+			SELECT id FROM (
+				SELECT id FROM post_revisions
+				WHERE post_id = ?
+				ORDER BY created_at DESC, id DESC
+				LIMIT ?
+			) AS retained_revisions
 		  )`, postID, postID, keep)
 	if err != nil {
 		return 0, fmt.Errorf("prune post revisions: %w", err)
