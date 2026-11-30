@@ -1,8 +1,12 @@
+<img src="admin/src/lib/assets/pocketpress-rounded.svg" alt="" width="64" height="64">
+
 # PocketPress
 
 **You built the product. Don't build the blog backend too.**
 
 PocketPress is a tiny, self-hosted blog backend for product developers. It gives an existing product website a clean writing dashboard and a stable content API. PocketPress is not a website builder and not a generic CMS.
+
+Maintained by [312 Technologies](https://github.com/312-Technologies).
 
 ## Features
 
@@ -25,6 +29,19 @@ PocketPress is a tiny, self-hosted blog backend for product developers. It gives
 - OpenAPI specification
 
 ## Quick start
+
+### Install the public beta on a server
+
+Point a domain at a fresh Debian or Ubuntu server and open ports 80 and 443.
+Replace `cms.example.com` with your domain and run this on the server.
+
+```sh
+curl -fsSLo pocketpress-install.sh https://github.com/312-Technologies/pocketpress/releases/download/v0.1.0-beta.6/install.sh && sudo sh pocketpress-install.sh cms.example.com
+```
+
+Open the HTTPS link shown by the installer and enter the setup code to create
+your site and owner account. See the [public beta release](https://github.com/312-Technologies/pocketpress/releases/tag/v0.1.0-beta.6)
+and its [installation guide](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/README.md).
 
 ### Docker
 
