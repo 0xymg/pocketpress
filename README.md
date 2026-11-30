@@ -14,6 +14,7 @@
 <p align="center">
   <a href="#install-pocketpress">Install</a> ·
   <a href="https://github.com/312-Technologies/pocketpress/releases">Releases</a> ·
+  <a href="#explore-the-workspace">Screenshots</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="LICENSE">MIT License</a>
 </p>
@@ -40,6 +41,14 @@ curl -fsSLo pocketpress-install.sh https://github.com/312-Technologies/pocketpre
 Open the HTTPS setup link printed by the installer. SQLite and local uploads are ready to use. The setup wizard also supports PostgreSQL, MySQL, and configured S3-compatible storage.
 
 [Public beta release](https://github.com/312-Technologies/pocketpress/releases/tag/v0.1.0-beta.6) · [Docker and production setup](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/README.md#quick-start)
+
+## Explore the workspace
+
+| Publishing calendar | Media library |
+| --- | --- |
+| [![Calendar with scheduled posts](docs/screenshots/pocketpress-calendar.png)](docs/screenshots/pocketpress-calendar.png) | [![Media library with folders and image thumbnails](docs/screenshots/pocketpress-media.png)](docs/screenshots/pocketpress-media.png) |
+| **Form builder** | **AI agent settings** |
+| [![Form builder with a two-step feedback form](docs/screenshots/pocketpress-forms.png)](docs/screenshots/pocketpress-forms.png) | [![Agent credentials and their assigned permissions](docs/screenshots/pocketpress-agents.png)](docs/screenshots/pocketpress-agents.png) |
 
 ## Documentation
 
