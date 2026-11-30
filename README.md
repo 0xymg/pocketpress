@@ -4,7 +4,7 @@
 
 **You built the product. Don't build the blog backend too.**
 
-PocketPress is a tiny, self-hosted blog backend for product developers. It gives an existing product website a clean writing dashboard and a stable content API. PocketPress is not a website builder and not a generic CMS.
+PocketPress is an open-source, self-hosted CMS for product blogs. It gives existing websites a writing dashboard and a stable content API. PocketPress is released under the [MIT License](LICENSE).
 
 Maintained by [312 Technologies](https://github.com/312-Technologies).
 
