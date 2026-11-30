@@ -4,10 +4,10 @@
 
 <h1 align="center">PocketPress</h1>
 
-<p align="center"><strong>Open-source headless CMS for product blogs</strong></p>
+<p align="center"><strong>Open-source headless CMS for humans and AI agents</strong></p>
 
 <p align="center">
-  Publish release notes, articles, and standalone pages on your own website.<br>
+  Write, review, and publish product blogs, release notes, and pages in one editorial workflow.<br>
   Self-host PocketPress and connect it to Next.js, Astro, SvelteKit, or any frontend that speaks HTTP.
 </p>
 
@@ -25,7 +25,7 @@
 - **Give your team a place to write.** Create posts and pages in a rich-text editor, share draft previews, and schedule updates. Use revision history and editorial review as your team grows.
 - **Bring an existing blog.** Import Markdown, Ghost, or WordPress content. Set canonical URLs, search metadata, and social images. Publish RSS and Atom feeds alongside your sitemap.
 - **Keep control of your frontend.** Fetch posts and pages through the REST API or TypeScript SDK. Use webhooks to trigger site builds and custom fields to model content for your site.
-- **Connect your tools.** Build forms for your website and use the Agent API or MCP to let AI tools work with drafts under scoped permissions.
+- **Connect your tools.** Build forms for your website. AI agents can prepare drafts through the Agent API or MCP and submit them for editorial review. Publishing and scheduling require explicit permission.
 
 ![PocketPress editor with an article draft and publishing controls](docs/screenshots/pocketpress-editor.png)
 
