@@ -1,47 +1,56 @@
-<img src="admin/src/lib/assets/pocketpress-rounded.svg" alt="" width="64" height="64">
+<p align="center">
+  <img src="admin/src/lib/assets/pocketpress-rounded.svg" alt="PocketPress logo" width="80" height="80">
+</p>
 
-# PocketPress
+<h1 align="center">PocketPress</h1>
 
-**You built the product. Don't build the blog backend too.**
+<p align="center"><strong>Open-source headless CMS for product blogs</strong></p>
 
-PocketPress is an open-source, self-hosted CMS for product blogs. It gives existing websites a writing dashboard and a stable content API. PocketPress is released under the [MIT License](LICENSE).
+<p align="center">
+  Publish release notes, articles, and standalone pages on your own website.<br>
+  Self-host PocketPress and connect it to Next.js, Astro, SvelteKit, or any frontend that speaks HTTP.
+</p>
 
-Maintained by [312 Technologies](https://github.com/312-Technologies).
+<p align="center">
+  <a href="#install-pocketpress">Install</a> ·
+  <a href="https://github.com/312-Technologies/pocketpress/releases">Releases</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
 
-## Features
+![PocketPress dashboard showing recently edited posts, drafts, and publishing status](docs/screenshots/pocketpress-dashboard.png)
 
-- Single executable or Docker image (no framework, no external services required)
-- First-run setup wizard
-- Owner and editor authentication (session-based, no tokens)
-- Posts, categories, and tags with Lexical rich-text editor
-- Draft, scheduled, published, and archived states
-- Cover images and media uploads (local or S3-compatible storage)
-- SEO metadata (title, description, canonical URL, Open Graph image)
-- Public REST API at `/api/v1` with pagination, filtering, caching, and ETags
-- RSS 2.0 and Atom 1.0 feeds (`/api/v1/feed.rss`, `/api/v1/feed.atom`)
-- Sitemap XML (`/api/v1/sitemap.xml`)
-- Official JavaScript/TypeScript SDK (`@pocketpress/sdk` in `sdk/`)
-- Import posts from Markdown (YAML frontmatter + Lexical conversion)
-- Import posts from Ghost JSON and WordPress WXR exports
-- Preview tokens for sharing drafts
-- Webhooks for rebuilding your frontend (post.published, post.updated, post.unpublished, post.deleted), with optional category/tag filters
-- Backups (database + local files)
-- OpenAPI specification
+## From first draft to live on your site
 
-## Quick start
+- **Give your team a place to write.** Create posts and pages in a rich-text editor, share draft previews, and schedule updates. Use revision history and editorial review as your team grows.
+- **Bring an existing blog.** Import Markdown, Ghost, or WordPress content. Set canonical URLs, search metadata, and social images. Publish RSS and Atom feeds alongside your sitemap.
+- **Keep control of your frontend.** Fetch posts and pages through the REST API or TypeScript SDK. Use webhooks to trigger site builds and custom fields to model content for your site.
+- **Connect your tools.** Build forms for your website and use the Agent API or MCP to let AI tools work with drafts under scoped permissions.
 
-### Install the public beta on a server
+![PocketPress editor with an article draft and publishing controls](docs/screenshots/pocketpress-editor.png)
 
-Point a domain at a fresh Debian or Ubuntu server and open ports 80 and 443.
-Replace `cms.example.com` with your domain and run this on the server.
+## Install PocketPress
+
+On a fresh Debian or Ubuntu server, point your domain at the server and open ports 80 and 443. Replace `cms.example.com` with your domain and run the installer.
 
 ```sh
 curl -fsSLo pocketpress-install.sh https://github.com/312-Technologies/pocketpress/releases/download/v0.1.0-beta.6/install.sh && sudo sh pocketpress-install.sh cms.example.com
 ```
 
-Open the HTTPS link shown by the installer and enter the setup code to create
-your site and owner account. See the [public beta release](https://github.com/312-Technologies/pocketpress/releases/tag/v0.1.0-beta.6)
-and its [installation guide](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/README.md).
+Open the HTTPS setup link printed by the installer. SQLite and local uploads are ready to use. The setup wizard also supports PostgreSQL, MySQL, and configured S3-compatible storage.
+
+[Public beta release](https://github.com/312-Technologies/pocketpress/releases/tag/v0.1.0-beta.6) · [Docker and production setup](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/README.md#quick-start)
+
+## Documentation
+
+- [Frontend integration for Next.js, Astro, and SvelteKit](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/docs/integration.md)
+- [Content API reference](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/api/openapi.yaml) and [JavaScript/TypeScript SDK](https://github.com/312-Technologies/pocketpress/tree/v0.1.0-beta.6/sdk)
+- [Agent API and MCP](https://github.com/312-Technologies/pocketpress/blob/v0.1.0-beta.6/docs/agent-api.md)
+
+PocketPress is maintained by [312 Technologies](https://github.com/312-Technologies) and released under the [MIT License](LICENSE). Bug reports and feature ideas are welcome in [GitHub Issues](https://github.com/312-Technologies/pocketpress/issues).
+
+<details>
+<summary>Technical reference for this branch</summary>
 
 ### Docker
 
@@ -341,3 +350,5 @@ npm test
 ## License
 
 MIT. See LICENSE for details.
+
+</details>
