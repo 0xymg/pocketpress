@@ -35,6 +35,7 @@
 	let databaseConnections = $state<Record<string, string>>({ postgresql: '', mysql: '' });
 	let databaseSetupToken = $state('');
 	const needsConnection = $derived(auth.setupDatabase.needs_connection?.includes(databaseDriver) ?? false);
+	const needsSetupCode = $derived(auth.setupDatabase.setup_token_required || needsConnection);
 	let selectedStorageDriver = $state('');
 	const storageDriver = $derived(selectedStorageDriver || auth.setupStorage.default_driver);
 	const s3Available = $derived(auth.setupStorage.drivers.includes('s3'));
@@ -45,10 +46,8 @@
 	let fieldErrors = $state<Record<string, string>>({});
 	const databasePayload = $derived({
 		database_driver: databaseDriver,
-		...(needsConnection ? {
-			database_connection: databaseConnections[databaseDriver],
-			database_setup_token: databaseSetupToken
-		} : {})
+		...(needsConnection ? { database_connection: databaseConnections[databaseDriver] } : {}),
+		...(needsSetupCode ? { database_setup_token: databaseSetupToken.trim() } : {})
 	});
 
 	function validate(): boolean {
@@ -70,12 +69,10 @@
 
 		if (step < steps.length - 1) {
 			fieldErrors = {};
-			if (step === 0 && needsConnection) {
-				if (!databaseConnections[databaseDriver]?.trim()) fieldErrors.database_connection = 'Enter a database connection string.';
-				if (!databaseSetupToken) fieldErrors.database_setup_token = 'Enter the setup token.';
-				if (Object.keys(fieldErrors).length > 0) return;
-			}
 			if (step === 0) {
+				if (needsConnection && !databaseConnections[databaseDriver]?.trim()) fieldErrors.database_connection = 'Enter a database connection string.';
+				if (needsSetupCode && !databaseSetupToken.trim()) fieldErrors.database_setup_token = 'Enter the setup code.';
+				if (Object.keys(fieldErrors).length > 0) return;
 				submitting = true;
 				try {
 					await testSetupDatabase(databasePayload);
@@ -191,9 +188,12 @@
 							/>
 							{#if fieldErrors.database_connection}<p class="text-xs text-destructive">{fieldErrors.database_connection}</p>{/if}
 						</div>
+					{/if}
+					{#if needsSetupCode}
 						<div class="space-y-1.5">
-							<Label for="database-setup-token">Setup token</Label>
+							<Label for="database-setup-token">Setup code</Label>
 							<Input id="database-setup-token" type="password" autocomplete="off" bind:value={databaseSetupToken} aria-invalid={!!fieldErrors.database_setup_token} disabled={submitting} />
+							<p class="text-xs text-muted-foreground">Enter the code shown when PocketPress was installed.</p>
 							{#if fieldErrors.database_setup_token}<p class="text-xs text-destructive">{fieldErrors.database_setup_token}</p>{/if}
 						</div>
 					{/if}

@@ -183,21 +183,26 @@ def verify(deployment, base, context, upstream):
     for variable in ("PP_APP_SECRET", "PP_ENCRYPTION_KEY"):
         assert variable in missing.stderr, f"startup error did not name {variable}"
         deployment.env[variable] = secrets.token_hex(32)
+    setup_code = secrets.token_hex(32)
+    deployment.env["PP_SETUP_TOKEN"] = setup_code
 
     deployment.start()
     ready()
     admin = "/api/admin/v1"
     credentials = {"email": "owner@example.test", "password": secrets.token_urlsafe(24)}
     initialized, _ = request(admin + "/setup/status")
-    assert not initialized["initialized"]
+    assert not initialized["initialized"] and initialized["database"]["setup_token_required"]
     request(admin + "/backups", status=401)
-    request(admin + "/setup/database/test", body={"database_driver": "sqlite"}, status=204)
+    request(admin + "/setup/database/test", body={"database_driver": "sqlite"}, status=400)
+    request(admin + "/setup/database/test", body={"database_driver": "sqlite", "database_setup_token": setup_code}, status=204)
     assert not request(admin + "/setup/status")[0]["initialized"]
-    request(admin + "/setup", body={
+    setup = {
         "owner_name": "Test Owner", "owner_email": credentials["email"],
         "password": credentials["password"], "site_name": "Smoke Blog",
         "site_url": "https://website.example", "timezone": "UTC",
-    }, status=201)
+    }
+    request(admin + "/setup", body=setup, status=400)
+    request(admin + "/setup", body={**setup, "database_setup_token": setup_code}, status=201)
     request(admin + "/setup/database/test", body={"database_driver": "sqlite"}, status=403)
     request(admin + "/auth/logout", body=b"", status=204)
     _, headers = request(admin + "/auth/login", body=credentials)

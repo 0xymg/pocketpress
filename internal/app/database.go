@@ -106,10 +106,12 @@ func (r *databaseRuntime) Options() auth.DatabaseOptions {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	driver := store.Dialect(r.active.DB())
-	if driver != store.SQLite {
-		return auth.DatabaseOptions{DefaultDriver: driver, Drivers: []string{driver}}
+	options := auth.DatabaseOptions{
+		DefaultDriver: driver, Drivers: []string{driver}, SetupTokenRequired: r.cfg.SetupToken != "",
 	}
-	options := auth.DatabaseOptions{DefaultDriver: store.SQLite, Drivers: []string{store.SQLite}}
+	if driver != store.SQLite {
+		return options
+	}
 	for _, candidate := range []string{store.PostgreSQL, store.MySQL} {
 		if r.cfg.databaseAddress(candidate) != "" {
 			options.Drivers = append(options.Drivers, candidate)
@@ -177,9 +179,6 @@ func (r *databaseRuntime) Initialize(ctx context.Context, connection auth.SetupC
 	}
 	current := store.Dialect(r.active.DB())
 	engine := connection.Driver
-	if engine == "" || engine == current {
-		return auth.NewService(r.active.DB(), r.logger).Setup(ctx, in)
-	}
 	failure := func(field, message string) (store.User, string, error) {
 		return store.User{}, "", &auth.SetupDatabaseError{Field: field, Message: message}
 	}
@@ -189,6 +188,12 @@ func (r *databaseRuntime) Initialize(ctx context.Context, connection auth.SetupC
 	}
 	if initialized {
 		return store.User{}, "", auth.ErrAlreadyInitialized
+	}
+	if err := r.validateSetupToken(connection.Token); err != nil {
+		return store.User{}, "", err
+	}
+	if engine == "" || engine == current {
+		return auth.NewService(r.active.DB(), r.logger).Setup(ctx, in)
 	}
 	if current != store.SQLite {
 		return failure("database_driver", "The database for this installation has already been selected.")
@@ -239,6 +244,9 @@ func (r *databaseRuntime) TestConnection(ctx context.Context, connection auth.Se
 	if initialized {
 		return auth.ErrAlreadyInitialized
 	}
+	if err := r.validateSetupToken(connection.Token); err != nil {
+		return err
+	}
 	current := store.Dialect(active.DB())
 	if connection.Driver == current {
 		if err := active.DB().PingContext(ctx); err != nil {
@@ -256,6 +264,18 @@ func (r *databaseRuntime) TestConnection(ctx context.Context, connection auth.Se
 	return st.Close()
 }
 
+func (r *databaseRuntime) validateSetupToken(token string) error {
+	if r.cfg.SetupToken == "" {
+		return nil
+	}
+	submitted := sha256.Sum256([]byte(token))
+	configured := sha256.Sum256([]byte(r.cfg.SetupToken))
+	if subtle.ConstantTimeCompare(submitted[:], configured[:]) != 1 {
+		return &auth.SetupDatabaseError{Field: "database_setup_token", Message: "Enter the setup code for this installation."}
+	}
+	return nil
+}
+
 func (r *databaseRuntime) openSetupConnection(ctx context.Context, connection auth.SetupConnection) (*store.Store, string, error) {
 	failure := func(field, message string) (*store.Store, string, error) {
 		return nil, "", &auth.SetupDatabaseError{Field: field, Message: message}
@@ -268,9 +288,7 @@ func (r *databaseRuntime) openSetupConnection(ctx context.Context, connection au
 	var enteredAddress string
 	field := "database_driver"
 	if address == "" {
-		submitted := sha256.Sum256([]byte(connection.Token))
-		configured := sha256.Sum256([]byte(r.cfg.SetupToken))
-		if r.cfg.SetupToken == "" || subtle.ConstantTimeCompare(submitted[:], configured[:]) != 1 {
+		if r.cfg.SetupToken == "" {
 			return failure("database_setup_token", "Enter the setup token configured for this installation.")
 		}
 		enteredAddress = strings.TrimSpace(connection.Address)

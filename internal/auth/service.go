@@ -82,9 +82,10 @@ type DatabaseSetup interface {
 }
 
 type DatabaseOptions struct {
-	DefaultDriver   string   `json:"default_driver"`
-	Drivers         []string `json:"drivers"`
-	NeedsConnection []string `json:"needs_connection,omitempty"`
+	DefaultDriver      string   `json:"default_driver"`
+	Drivers            []string `json:"drivers"`
+	NeedsConnection    []string `json:"needs_connection,omitempty"`
+	SetupTokenRequired bool     `json:"setup_token_required,omitempty"`
 }
 
 type SetupConnection struct {

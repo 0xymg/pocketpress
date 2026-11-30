@@ -41,6 +41,17 @@ jobs:
           done
           cd artifacts
           sha256sum ./*.tar.gz > SHA256SUMS
+          sed "s/__POCKETPRESS_RELEASE__/$GITHUB_REF_NAME/" ../scripts/install.sh > install.sh
+          sh -n install.sh
+      - name: Verify fresh server installation
+        shell: bash
+        run: |
+          sed "s|^base=.*|base=\"file://$GITHUB_WORKSPACE/artifacts\"|" \
+            artifacts/install.sh > "$RUNNER_TEMP/pocketpress-install-smoke.sh"
+          sudo sh "$RUNNER_TEMP/pocketpress-install-smoke.sh" pocketpress.localhost | sed '/^Setup code:/d'
+          sudo systemctl is-active pocketpress.service caddy.service
+          curl --fail --silent --show-error http://127.0.0.1:8090/api/admin/v1/setup/status | \
+            jq -e '.initialized == false and .database.setup_token_required == true'
       - uses: actions/upload-artifact@v4
         with:
           name: release-archives

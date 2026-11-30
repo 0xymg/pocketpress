@@ -54,6 +54,7 @@ export interface SetupDriverOptions {
 	default_driver: string;
 	drivers: string[];
 	needs_connection?: string[];
+	setup_token_required?: boolean;
 }
 
 export interface AdminBranding {

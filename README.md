@@ -35,6 +35,20 @@ PocketPress is a tiny, self-hosted blog backend for product developers. It gives
 
 ## Quick start
 
+### Install on a server
+
+Point a domain at a fresh Debian or Ubuntu server and open ports 80 and 443.
+Run this on the server with your domain:
+
+```bash
+curl -fsSLo pocketpress-install.sh https://github.com/0xymg/pocketpress/releases/download/v0.1.0-beta.6/install.sh && sudo sh pocketpress-install.sh cms.example.com
+```
+
+The installer starts PocketPress as a system service and configures HTTPS.
+Open the setup link printed by the installer, enter the setup code, and
+follow the wizard to choose the database, choose media storage, and create
+the first owner. SQLite and local storage work out of the box.
+
 ### Docker for local evaluation
 
 ```bash
@@ -70,7 +84,8 @@ cms.example.com {
 }
 ```
 
-Restrict access to the setup wizard until you have created the owner account.
+Set `PP_SETUP_TOKEN` to a separate random value to protect the setup wizard
+until you have created the owner account.
 Complete setup and sign in at the HTTPS address. `PP_PUBLIC_URL` is the CMS
 address, while the setup wizard's **Site URL** is the public website that
 consumes your content. Set `PP_TRUSTED_PROXIES` to the specific proxy peer
@@ -109,7 +124,7 @@ All configuration is via environment variables (prefix `PP_`). CLI flags take pr
 | `PP_DATA_DIR` | `./pp_data` | Directory for SQLite database and local file uploads |
 | `PP_POSTGRES_URL` | (empty) | PostgreSQL connection URL for the PostgreSQL setup option |
 | `PP_MYSQL_DSN` | (empty) | MySQL connection string for the MySQL setup option |
-| `PP_SETUP_TOKEN` | (empty) | Enables entering a database connection in the setup wizard. Requires `PP_ENCRYPTION_KEY` and at least 32 characters |
+| `PP_SETUP_TOKEN` | (empty) | Protects first-run setup and enables entering a remote database connection in the wizard. Requires `PP_ENCRYPTION_KEY` and at least 32 characters |
 | `PP_PUBLIC_URL` | (empty) | Externally-reachable base URL (optional; used for preview URL template) |
 | `PP_LOG_LEVEL` | `info` | Minimum log level: `debug`, `info`, `warn`, `error` |
 | `PP_APP_SECRET` | (empty) | Secret for signing preview tokens (auto-generated in development) |

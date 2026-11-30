@@ -93,8 +93,21 @@ describe('Setup wizard', () => {
 		await fireEvent.click(screen.getByRole('radio', { name: 'MySQL' }));
 		await advanceStep();
 		expect(screen.getByText('Enter a database connection string.')).toBeInTheDocument();
-		expect(screen.getByText('Enter the setup token.')).toBeInTheDocument();
+		expect(screen.getByText('Enter the setup code.')).toBeInTheDocument();
 		expect(screen.queryByLabelText('Media storage')).not.toBeInTheDocument();
+	});
+
+	it('requires the installation code even when using SQLite', async () => {
+		auth.setupDatabase = { default_driver: 'sqlite', drivers: ['sqlite'], setup_token_required: true };
+		render(Page);
+		await advanceStep();
+		expect(fetch).not.toHaveBeenCalled();
+		await fireEvent.input(screen.getByLabelText('Setup code'), { target: { value: ' setup-code ' } });
+		await advanceStep();
+		expect(fetch).toHaveBeenCalledWith('/api/admin/v1/setup/database/test', expect.objectContaining({
+			body: JSON.stringify({ database_driver: 'sqlite', database_setup_token: 'setup-code' })
+		}));
+		expect(await screen.findByLabelText('Media storage')).toBeInTheDocument();
 	});
 
 	it('blocks submission client-side when required fields are empty', async () => {
